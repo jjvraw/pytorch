@@ -5974,10 +5974,6 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
         self.assertEqual(out, fn(a, b, c))
         self.check_code(code[0], num_kernels=2, num_allocs=2, num_deallocs=4)
 
-    @requires_cuda_and_triton
-    @unittest.skipIf(
-        not PLATFORM_SUPPORTS_FP8, "fp8e4nv (float8_e4m3fn) requires SM 8.9+"
-    )
     def test_wrap_fusion_norm_quant(self):
         @triton.jit
         def _normalization_fwd(
@@ -6155,6 +6151,216 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
         self.check_code(code[0], num_kernels=1, num_allocs=1, num_deallocs=3)
 
     @requires_cuda_and_triton
+    def test_wrap_fusion_multihead_reduction_epilogue(self):
+        @triton.jit
+        def matmul_kernel(
+            a_ptr,
+            b_ptr,
+            c_ptr,
+            M,
+            N,
+            K,
+            stride_am,
+            stride_ak,
+            stride_bk,
+            stride_bn,
+            stride_cm,
+            stride_cn,
+            BLOCK_SIZE_M: tl.constexpr,
+            BLOCK_SIZE_N: tl.constexpr,
+            BLOCK_SIZE_K: tl.constexpr,
+            GROUP_SIZE_M: tl.constexpr,
+        ):
+            pid = tl.program_id(axis=0)
+            num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
+            num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+            num_pid_in_group = GROUP_SIZE_M * num_pid_n
+            group_id = pid // num_pid_in_group
+            first_pid_m = group_id * GROUP_SIZE_M
+            group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
+            pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+            pid_n = (pid % num_pid_in_group) // group_size_m
+
+            offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
+            offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
+            offs_k = tl.arange(0, BLOCK_SIZE_K)
+            a_ptrs = a_ptr + (
+                offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak
+            )
+            b_ptrs = b_ptr + (
+                offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
+            )
+
+            accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+            for k in range(tl.cdiv(K, BLOCK_SIZE_K)):
+                a = tl.load(
+                    a_ptrs, mask=offs_k[None, :] < K - k * BLOCK_SIZE_K, other=0.0
+                )
+                b = tl.load(
+                    b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_SIZE_K, other=0.0
+                )
+                accumulator = tl.dot(a, b, accumulator)
+                a_ptrs += BLOCK_SIZE_K * stride_ak
+                b_ptrs += BLOCK_SIZE_K * stride_bk
+
+            c = accumulator
+
+            offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+            offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+            c_ptrs = c_ptr + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
+            c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
+            tl.store(c_ptrs, c, mask=c_mask)
+
+        head_dim = 64
+
+        def fn(a, b, w, s):
+            M, K = a.shape
+            K2, N = b.shape
+            C = torch.empty((M, N), device=a.device, dtype=torch.float32)
+            BLOCK_M, BLOCK_N, BLOCK_K = 32, head_dim, 32
+            grid = (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N),)
+            torch.library.wrap_triton(
+                matmul_kernel,
+                output_tile=("BLOCK_SIZE_M", "BLOCK_SIZE_N"),
+                pid_remap=("pid_m", "pid_n"),
+            )[grid](
+                a, b, C, M, N, K,
+                a.stride(0), a.stride(1),
+                b.stride(0), b.stride(1),
+                C.stride(0), C.stride(1),
+                BLOCK_SIZE_M=BLOCK_M,
+                BLOCK_SIZE_N=BLOCK_N,
+                BLOCK_SIZE_K=BLOCK_K,
+                GROUP_SIZE_M=4,
+            )
+            n_heads = N // head_dim
+            normed = torch.nn.functional.rms_norm(
+                C.view(M, n_heads, head_dim), (head_dim,), w
+            )
+            return (normed * s).view(M, N)
+
+        M, N, K = 128, 256, 64  # 4 heads of head_dim 64
+        a = torch.randn(M, K, device="cuda") * 0.1
+        b = torch.randn(K, N, device="cuda") * 0.1
+        w = torch.randn(head_dim, device="cuda")
+        s = torch.randn(M, N // head_dim, 1, device="cuda")
+
+        out, code = run_and_get_code(torch.compile(fn, dynamic=False), a, b, w, s)
+        self.assertEqual(out, fn(a, b, w, s), atol=1e-4, rtol=1e-4)
+        self.check_code(code[0], num_kernels=1, num_allocs=1, num_deallocs=4)
+
+    @requires_cuda_and_triton
+    def test_wrap_fusion_multihead_reduction_epilogue_per_head_operands(self):
+        @triton.jit
+        def matmul_kernel(
+            a_ptr,
+            b_ptr,
+            c_ptr,
+            M,
+            N,
+            K,
+            stride_am,
+            stride_ak,
+            stride_bk,
+            stride_bn,
+            stride_cm,
+            stride_cn,
+            BLOCK_SIZE_M: tl.constexpr,
+            BLOCK_SIZE_N: tl.constexpr,
+            BLOCK_SIZE_K: tl.constexpr,
+            GROUP_SIZE_M: tl.constexpr,
+        ):
+            pid = tl.program_id(axis=0)
+            num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
+            num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+            num_pid_in_group = GROUP_SIZE_M * num_pid_n
+            group_id = pid // num_pid_in_group
+            first_pid_m = group_id * GROUP_SIZE_M
+            group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
+            pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+            pid_n = (pid % num_pid_in_group) // group_size_m
+
+            offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
+            offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
+            offs_k = tl.arange(0, BLOCK_SIZE_K)
+            a_ptrs = a_ptr + (
+                offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak
+            )
+            b_ptrs = b_ptr + (
+                offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
+            )
+
+            accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+            for k in range(tl.cdiv(K, BLOCK_SIZE_K)):
+                a = tl.load(
+                    a_ptrs, mask=offs_k[None, :] < K - k * BLOCK_SIZE_K, other=0.0
+                )
+                b = tl.load(
+                    b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_SIZE_K, other=0.0
+                )
+                accumulator = tl.dot(a, b, accumulator)
+                a_ptrs += BLOCK_SIZE_K * stride_ak
+                b_ptrs += BLOCK_SIZE_K * stride_bk
+
+            c = accumulator
+
+            offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+            offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+            c_ptrs = c_ptr + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
+            c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
+            tl.store(c_ptrs, c, mask=c_mask)
+
+        head_dim = 64
+
+        def fn(a, b, bias, gamma, keep):
+            M, K = a.shape
+            K2, N = b.shape
+            C = torch.empty((M, N), device=a.device, dtype=torch.float32)
+            BLOCK_M, BLOCK_N, BLOCK_K = 32, head_dim, 32
+            grid = (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N),)
+            torch.library.wrap_triton(
+                matmul_kernel,
+                output_tile=("BLOCK_SIZE_M", "BLOCK_SIZE_N"),
+                pid_remap=("pid_m", "pid_n"),
+            )[grid](
+                a, b, C, M, N, K,
+                a.stride(0), a.stride(1),
+                b.stride(0), b.stride(1),
+                C.stride(0), C.stride(1),
+                BLOCK_SIZE_M=BLOCK_M,
+                BLOCK_SIZE_N=BLOCK_N,
+                BLOCK_SIZE_K=BLOCK_K,
+                GROUP_SIZE_M=4,
+            )
+            n_heads = N // head_dim
+            h = (C + bias).view(M, n_heads, head_dim)
+            normed = torch.nn.functional.rms_norm(h, (head_dim,)) * gamma
+            return torch.where(keep, h, normed).view(M, N)
+
+        N, K = 256, 64  # 4 heads of head_dim 64
+        n_heads = N // head_dim
+        b = torch.randn(K, N, device="cuda") * 0.1
+        bias = torch.randn(N, device="cuda")
+        gamma = torch.randn(n_heads, head_dim, device="cuda")
+        keep = torch.tensor([False, False, True, False], device="cuda").view(
+            n_heads, 1
+        )
+        # M = 100 leaves the last row tile partly masked.
+        for M in (128, 100):
+            torch._dynamo.reset()
+            a = torch.randn(M, K, device="cuda") * 0.1
+            out, code = run_and_get_code(
+                torch.compile(fn, dynamic=False), a, b, bias, gamma, keep
+            )
+            self.assertEqual(
+                out, fn(a, b, bias, gamma, keep), atol=1e-4, rtol=1e-4
+            )
+            self.assertEqual(code[0].count("def triton_"), 0)
+            # The head index is the program's pid_n, not a per-row tensor.
+            self.assertIn("= pid_n\n", code[0])
+            self.assertNotIn(f"xindex % {n_heads})", code[0])
+
+    @requires_cuda_and_triton
     def test_wrap_fusion_2d_matmul(self):
         @triton.jit
         def naive_matmul_kernel(
@@ -6235,6 +6441,287 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
         self.check_code(code[0], num_kernels=1, num_allocs=1, num_deallocs=3)
 
     @requires_cuda_and_triton
+    def test_wrap_fusion_2d_reduction_epilogue_rownorm(self):
+        @triton.jit
+        def naive_matmul_kernel(
+            a_ptr,
+            b_ptr,
+            c_ptr,
+            M,
+            N,
+            K,
+            stride_am,
+            stride_ak,
+            stride_bk,
+            stride_bn,
+            stride_cm,
+            stride_cn,
+            BLOCK_M: tl.constexpr,
+            BLOCK_N: tl.constexpr,
+            BLOCK_K: tl.constexpr,
+        ):
+            pid_m = tl.program_id(1)
+            pid_n = tl.program_id(0)
+            rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+            rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+            rk = tl.arange(0, BLOCK_K)
+            a_ptrs = a_ptr + rm[:, None] * stride_am + rk[None, :] * stride_ak
+            b_ptrs = b_ptr + rk[:, None] * stride_bk + rn[None, :] * stride_bn
+            acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            for k in range(0, K, BLOCK_K):
+                a = tl.load(
+                    a_ptrs, mask=(rm[:, None] < M) & (rk[None, :] + k < K), other=0.0
+                )
+                b = tl.load(
+                    b_ptrs, mask=(rk[:, None] + k < K) & (rn[None, :] < N), other=0.0
+                )
+                acc = tl.dot(a, b, acc)
+                a_ptrs += BLOCK_K * stride_ak
+                b_ptrs += BLOCK_K * stride_bk
+            c_ptrs = c_ptr + rm[:, None] * stride_cm + rn[None, :] * stride_cn
+            tl.store(c_ptrs, acc, mask=(rm[:, None] < M) & (rn[None, :] < N))
+
+        def fn(a, b, w):
+            M, K = a.shape
+            K2, N = b.shape
+            c = torch.empty((M, N), device=a.device, dtype=torch.float32)
+            BLOCK_M, BLOCK_N, BLOCK_K = 32, 64, 32
+            grid = (triton.cdiv(N, BLOCK_N), triton.cdiv(M, BLOCK_M))
+            torch.library.wrap_triton(
+                naive_matmul_kernel,
+                output_tile=("BLOCK_M", "BLOCK_N"),
+                pid_remap=("pid_m", "pid_n"),
+            )[grid](
+                a,
+                b,
+                c,
+                M,
+                N,
+                K,
+                a.stride(0),
+                a.stride(1),
+                b.stride(0),
+                b.stride(1),
+                c.stride(0),
+                c.stride(1),
+                BLOCK_M=BLOCK_M,
+                BLOCK_N=BLOCK_N,
+                BLOCK_K=BLOCK_K,
+            )
+            return torch.nn.functional.rms_norm(c, (c.shape[-1],), w)
+
+        M, N, K = 256, 64, 128  # N == BLOCK_N: single tile along the reduced axis
+        a = torch.randn(M, K, device="cuda") * 0.1
+        b = torch.randn(K, N, device="cuda") * 0.1
+        w = torch.randn(N, device="cuda")
+
+        out, code = run_and_get_code(torch.compile(fn, dynamic=False), a, b, w)
+        self.assertEqual(out, fn(a, b, w), atol=1e-4, rtol=1e-4)
+        self.check_code(code[0], num_kernels=1, num_allocs=1, num_deallocs=3)
+
+        def fn_per_head(a, b, w):
+            M, K = a.shape
+            K2, N2 = b.shape
+            c = torch.empty((M, N2), device=a.device, dtype=torch.float32)
+            BLOCK_M, BLOCK_N, BLOCK_K = 32, 64, 32
+            grid = (triton.cdiv(N2, BLOCK_N), triton.cdiv(M, BLOCK_M))
+            torch.library.wrap_triton(
+                naive_matmul_kernel,
+                output_tile=("BLOCK_M", "BLOCK_N"),
+                pid_remap=("pid_m", "pid_n"),
+            )[grid](
+                a, b, c, M, N2, K,
+                a.stride(0), a.stride(1),
+                b.stride(0), b.stride(1),
+                c.stride(0), c.stride(1),
+                BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
+            )
+            n_heads = N2 // 64
+            normed = torch.nn.functional.rms_norm(c.view(M, n_heads, 64), (64,), w)
+            return normed.view(M, N2)
+
+        torch._dynamo.reset()
+        b2 = torch.randn(K, 128, device="cuda") * 0.1  # 2 heads of head_dim 64
+        w2 = torch.randn(64, device="cuda")
+        out2, code2 = run_and_get_code(
+            torch.compile(fn_per_head, dynamic=False), a, b2, w2
+        )
+        self.assertEqual(out2, fn_per_head(a, b2, w2), atol=1e-4, rtol=1e-4)
+        self.check_code(code2[0], num_kernels=1, num_allocs=1, num_deallocs=3)
+
+        def fn_3d(a, b, w, s):
+            M, K = a.shape
+            K2, N2 = b.shape
+            n_heads, hd = N2 // 64, 64
+            c = torch.empty((M, n_heads, hd), device=a.device, dtype=torch.float32)
+            BLOCK_M, BLOCK_N, BLOCK_K = 32, 64, 32
+            grid = (triton.cdiv(N2, BLOCK_N), triton.cdiv(M, BLOCK_M))
+            torch.library.wrap_triton(
+                naive_matmul_kernel,
+                output_tile=("BLOCK_M", "BLOCK_N"),
+                pid_remap=("pid_m", "pid_n"),
+            )[grid](
+                a, b, c, M, N2, K,
+                a.stride(0), a.stride(1),
+                b.stride(0), b.stride(1),
+                N2, 1,  # kernel-view strides of the flat (M, N2) layout
+                BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
+            )
+            return torch.nn.functional.rms_norm(c, (hd,), w) * s
+
+        torch._dynamo.reset()
+        s = torch.randn(M, 2, 1, device="cuda")
+        out3, code3 = run_and_get_code(
+            torch.compile(fn_3d, dynamic=False), a, b2, w2, s
+        )
+        self.assertEqual(out3, fn_3d(a, b2, w2, s), atol=1e-4, rtol=1e-4)
+        self.check_code(code3[0], num_kernels=1, num_allocs=1, num_deallocs=4)
+
+    @requires_cuda_and_triton
+    def test_wrap_fusion_autotuned_pointwise(self):
+        @triton.autotune(
+            configs=[
+                triton.Config({"BLOCK_SIZE": 128}, num_warps=4),
+                triton.Config({"BLOCK_SIZE": 256}, num_warps=8),
+            ],
+            key=["n_cols"],
+        )
+        @triton.jit
+        def scale_rows(X, Y, stride, n_cols, BLOCK_SIZE: tl.constexpr):
+            row = tl.program_id(0)
+            cols = tl.arange(0, BLOCK_SIZE)
+            mask = cols < n_cols
+            x = tl.load(X + row * stride + cols, mask=mask)
+            tl.store(Y + row * stride + cols, x * 2.0, mask=mask)
+
+        def fn(x, g):
+            B, N = x.shape
+            y = torch.empty_like(x)
+            torch.library.wrap_triton(scale_rows, output_tile=(1, "BLOCK_SIZE"))[
+                (B,)
+            ](x, y, x.stride(0), N)
+            return y * g
+
+        x = torch.randn(64, 100, device="cuda")  # pads under both configs
+        g = torch.randn(64, 100, device="cuda")
+        out, code = run_and_get_code(torch.compile(fn, dynamic=False), x, g)
+        self.assertEqual(out, fn(x, g))
+        self.check_code(code[0], num_kernels=1, num_allocs=1, num_deallocs=2)
+
+    @requires_cuda_and_triton
+    def test_wrap_fusion_autotuned_reduction_covering(self):
+        @triton.autotune(
+            configs=[
+                triton.Config({"BLOCK_SIZE": 128}, num_warps=4),
+                triton.Config({"BLOCK_SIZE": 256}, num_warps=4),
+            ],
+            key=["n_cols"],
+        )
+        @triton.jit
+        def scale_rows(X, Y, stride, n_cols, BLOCK_SIZE: tl.constexpr):
+            row = tl.program_id(0)
+            cols = tl.arange(0, BLOCK_SIZE)
+            mask = cols < n_cols
+            x = tl.load(X + row * stride + cols, mask=mask)
+            tl.store(Y + row * stride + cols, x * 2.0, mask=mask)
+
+        def fn(x):
+            B, N = x.shape
+            y = torch.empty_like(x)
+            torch.library.wrap_triton(scale_rows, output_tile=(1, "BLOCK_SIZE"))[
+                (B,)
+            ](x, y, x.stride(0), N)
+            return y / y.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
+
+        x = torch.randn(64, 100, device="cuda")
+        out, code = run_and_get_code(torch.compile(fn, dynamic=False), x)
+        self.assertEqual(out, fn(x))
+        self.check_code(code[0], num_kernels=1, num_allocs=1, num_deallocs=1)
+
+    @requires_cuda_and_triton
+    def test_wrap_fusion_autotuned_reduction_undercovering(self):
+        @triton.autotune(
+            configs=[
+                triton.Config(
+                    {"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 32}, num_warps=4
+                ),
+                triton.Config(
+                    {"BLOCK_M": 32, "BLOCK_N": 128, "BLOCK_K": 32}, num_warps=4
+                ),
+            ],
+            key=["N"],
+        )
+        @triton.jit
+        def naive_matmul_kernel(
+            a_ptr,
+            b_ptr,
+            c_ptr,
+            M,
+            N,
+            K,
+            stride_am,
+            stride_ak,
+            stride_bk,
+            stride_bn,
+            stride_cm,
+            stride_cn,
+            BLOCK_M: tl.constexpr,
+            BLOCK_N: tl.constexpr,
+            BLOCK_K: tl.constexpr,
+        ):
+            pid_m = tl.program_id(1)
+            pid_n = tl.program_id(0)
+            rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+            rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+            rk = tl.arange(0, BLOCK_K)
+            a_ptrs = a_ptr + rm[:, None] * stride_am + rk[None, :] * stride_ak
+            b_ptrs = b_ptr + rk[:, None] * stride_bk + rn[None, :] * stride_bn
+            acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            for k in range(0, K, BLOCK_K):
+                a = tl.load(
+                    a_ptrs, mask=(rm[:, None] < M) & (rk[None, :] + k < K), other=0.0
+                )
+                b = tl.load(
+                    b_ptrs, mask=(rk[:, None] + k < K) & (rn[None, :] < N), other=0.0
+                )
+                acc = tl.dot(a, b, acc)
+                a_ptrs += BLOCK_K * stride_ak
+                b_ptrs += BLOCK_K * stride_bk
+            c_ptrs = c_ptr + rm[:, None] * stride_cm + rn[None, :] * stride_cn
+            tl.store(c_ptrs, acc, mask=(rm[:, None] < M) & (rn[None, :] < N))
+
+        def fn(a, b, w):
+            M, K = a.shape
+            K2, N = b.shape
+            c = torch.empty((M, N), device=a.device, dtype=torch.float32)
+
+            def grid(META):
+                return (
+                    triton.cdiv(N, META["BLOCK_N"]),
+                    triton.cdiv(M, META["BLOCK_M"]),
+                )
+
+            torch.library.wrap_triton(
+                naive_matmul_kernel,
+                output_tile=("BLOCK_M", "BLOCK_N"),
+                pid_remap=("pid_m", "pid_n"),
+            )[grid](
+                a, b, c, M, N, K,
+                a.stride(0), a.stride(1),
+                b.stride(0), b.stride(1),
+                c.stride(0), c.stride(1),
+            )
+            return torch.nn.functional.rms_norm(c, (c.shape[-1],), w)
+
+        M, N, K = 128, 128, 64
+        a = torch.randn(M, K, device="cuda") * 0.1
+        b = torch.randn(K, N, device="cuda") * 0.1
+        w = torch.randn(N, device="cuda")
+        out, code = run_and_get_code(torch.compile(fn, dynamic=False), a, b, w)
+        self.assertEqual(out, fn(a, b, w), atol=1e-4, rtol=1e-4)
+        self.check_code(code[0], num_kernels=2, num_allocs=None, num_deallocs=None)
+
+    @requires_cuda_and_triton
     def test_wrap_fusion_cast(self):
         @triton.jit
         def add_kernel(in_ptr0, in_ptr1, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
@@ -6285,6 +6772,33 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
         self.check_code(code[0], num_kernels=1, num_allocs=1, num_deallocs=1)
 
     @requires_cuda_and_triton
+    def test_wrap_fusion_pointwise_epilogue_padded_row_tile(self):
+        @triton.jit
+        def row_scale_kernel(
+            x_ptr, out_ptr, row_stride, n_cols, BLOCK_SIZE: tl.constexpr
+        ):
+            row = tl.program_id(0)
+            cols = tl.arange(0, BLOCK_SIZE)
+            mask = cols < n_cols
+            x = tl.load(x_ptr + row * row_stride + cols, mask=mask)
+            tl.store(out_ptr + row * row_stride + cols, x * 2.0, mask=mask)
+
+        def fn(x, g):
+            B, N = x.shape
+            out = torch.empty_like(x)
+            BLOCK_SIZE = triton.next_power_of_2(N)
+            wrap_triton(row_scale_kernel, output_tile=(1, "BLOCK_SIZE"))[(B,)](
+                x, out, x.stride(0), N, BLOCK_SIZE=BLOCK_SIZE
+            )
+            return out * g
+
+        x = torch.randn(64, 96, device="cuda")
+        g = torch.randn(64, 96, device="cuda")
+        out, code = run_and_get_code(torch.compile(fn), x, g)
+        self.assertEqual(out, fn(x, g))
+        self.check_code(code[0], num_kernels=1, num_allocs=1, num_deallocs=2)
+
+    @requires_cuda_and_triton
     def test_wrap_fusion_cumsum(self):
         @triton.jit
         def add_kernel(in_ptr0, in_ptr1, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
@@ -6309,6 +6823,193 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
         out, code = run_and_get_code(torch.compile(fn), a, b)
         self.assertEqual(out, fn(a, b))
         self.check_code(code[0], num_kernels=1, num_allocs=1, num_deallocs=2)
+
+    @requires_cuda_and_triton
+    def test_wrap_fusion_group_quant_epilogue_aux_scales(self):
+        @triton.jit
+        def double_kernel(x_ptr, out_ptr, n_cols: tl.constexpr, BLOCK: tl.constexpr):
+            row = tl.program_id(0)
+            offs = tl.arange(0, BLOCK)
+            mask = offs < n_cols
+            x = tl.load(x_ptr + row * n_cols + offs, mask=mask)
+            tl.store(out_ptr + row * n_cols + offs, x * 2.0, mask=mask)
+
+        def fn(x):
+            m, k = x.shape
+            out = torch.empty_like(x)
+            wrap_triton(double_kernel, output_tile=("BLOCK",))[(m,)](
+                x, out, k, BLOCK=512
+            )
+            g = out.view(m, k // 128, 128)
+            s = (g.abs().amax(dim=-1, keepdim=True) / 448.0).clamp(min=1e-4)
+            q = (g / s).clamp(-448.0, 448.0).view(m, k).to(torch.float8_e4m3fn)
+            return q, s.squeeze(-1)
+
+        x = torch.randn(8, 512, device="cuda")  # 4 groups per row tile
+        ref = fn(x)
+        out, code = run_and_get_code(torch.compile(fn), x)
+        self.assertEqual(out[0].float(), ref[0].float(), atol=0.5, rtol=0.2)
+        self.assertEqual(out[1], ref[1], atol=1e-5, rtol=1e-3)
+        self.check_code(code[0], num_kernels=1, num_allocs=2, num_deallocs=1)
+
+    @requires_cuda_and_triton
+    def test_wrap_fusion_group_quant_epilogue_padded_tile(self):
+        @triton.jit
+        def double_kernel(x_ptr, out_ptr, n_cols, BLOCK: tl.constexpr):
+            row = tl.program_id(0)
+            offs = tl.arange(0, BLOCK)
+            mask = offs < n_cols
+            x = tl.load(x_ptr + row * n_cols + offs, mask=mask)
+            tl.store(out_ptr + row * n_cols + offs, x * 2.0, mask=mask)
+
+        def fn(x):
+            m, k = x.shape
+            out = torch.empty_like(x)
+            wrap_triton(double_kernel, output_tile=(1, "BLOCK"))[(m,)](
+                x, out, k, BLOCK=512
+            )
+            g = out.view(m, k // 128, 128)
+            s = (g.abs().amax(dim=-1, keepdim=True) / 448.0).clamp(min=1e-4)
+            q = (g / s).clamp(-448.0, 448.0).view(m, k).to(torch.float8_e4m3fn)
+            return q, s.squeeze(-1)
+
+        x = torch.randn(8, 384, device="cuda")
+        ref = fn(x)
+        out, code = run_and_get_code(torch.compile(fn), x)
+        self.assertEqual(out[0].float(), ref[0].float(), atol=0.5, rtol=0.2)
+        self.assertEqual(out[1], ref[1], atol=1e-5, rtol=1e-3)
+        self.check_code(code[0], num_kernels=1, num_allocs=2, num_deallocs=1)
+
+    @requires_cuda_and_triton
+    def test_wrap_fusion_row_tile_ambiguous_grid(self):
+        @triton.jit
+        def double_kernel(x_ptr, out_ptr, n_cols, BLOCK: tl.constexpr):
+            row = tl.program_id(0)
+            offs = tl.arange(0, BLOCK)
+            mask = offs < n_cols
+            x = tl.load(x_ptr + row * n_cols + offs, mask=mask)
+            tl.store(out_ptr + row * n_cols + offs, x * 2.0, mask=mask)
+
+        def make(output_tile, epilogue):
+            def fn(x, z):
+                m, k = x.shape
+                out = torch.empty_like(x)
+                wrap_triton(double_kernel, output_tile=output_tile)[(m,)](
+                    x, out, k, BLOCK=1024
+                )
+                if epilogue == "pointwise":
+                    return (out * z,)
+                g = out.view(m, k // 128, 128)
+                s = (g.abs().amax(dim=-1, keepdim=True) / 448.0).clamp(min=1e-4)
+                q = (g / s).clamp(-448.0, 448.0).view(m, k).to(torch.float8_e4m3fn)
+                return q, s.squeeze(-1)
+
+            return fn
+
+        for m in (2, 4):
+            x = torch.randn(m, 896, device="cuda")
+            z = torch.randn(m, 896, device="cuda")
+            for epilogue in ("pointwise", "group-quant"):
+                for output_tile, num_kernels in (((1, "BLOCK"), 1), (("BLOCK",), 2)):
+                    with self.subTest(m=m, epilogue=epilogue, output_tile=output_tile):
+                        torch._dynamo.reset()
+                        fn = make(output_tile, epilogue)
+                        ref = fn(x, z)
+                        out, code = run_and_get_code(torch.compile(fn), x, z)
+                        if epilogue == "pointwise":
+                            self.assertEqual(out[0], ref[0])
+                        else:
+                            self.assertEqual(
+                                out[0].float(), ref[0].float(), atol=0.5, rtol=0.2
+                            )
+                            self.assertEqual(out[1], ref[1], atol=1e-5, rtol=1e-3)
+                        self.check_code(code[0], num_kernels, None, None)
+
+    @requires_cuda_and_triton
+    def test_wrap_fusion_flat_tile_same_grid_as_rows(self):
+        @triton.jit
+        def double_kernel(x_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
+            offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offs < n_elements
+            x = tl.load(x_ptr + offs, mask=mask)
+            tl.store(out_ptr + offs, x * 2.0, mask=mask)
+
+        def make(epilogue):
+            def fn(x, z):
+                out = torch.empty_like(x)
+                grid = (triton.cdiv(x.numel(), 1024),)
+                wrap_triton(double_kernel, output_tile=("BLOCK",))[grid](
+                    x, out, x.numel(), BLOCK=1024
+                )
+                if epilogue == "row-amax":
+                    return (out.abs().amax(-1, keepdim=True),)
+                return (out * z,)
+
+            return fn
+
+        for k, epilogue, num_kernels in (
+            (896, "pointwise", 2),
+            (896, "row-amax", 2),
+            (1024, "pointwise", 1),
+        ):
+            with self.subTest(k=k, epilogue=epilogue):
+                torch._dynamo.reset()
+                x = torch.randn(2, k, device="cuda")
+                z = torch.randn(2, k, device="cuda")
+                fn = make(epilogue)
+                ref = fn(x, z)
+                out, code = run_and_get_code(torch.compile(fn), x, z)
+                self.assertEqual(out[0], ref[0])
+                self.check_code(code[0], num_kernels, None, None)
+
+    def test_wrap_triton_row_output_tile_validation(self):
+        @triton.jit
+        def kernel(x_ptr, BLOCK: tl.constexpr):
+            pass
+
+        with self.assertRaisesRegex(Exception, "pid_remap"):
+            wrap_triton(kernel, output_tile=(1, "BLOCK"), pid_remap=("pid",))
+        for bad in ((2, "BLOCK"), ("BLOCK", 1), (1, "BLOCK", "BLOCK")):
+            with self.assertRaises(Exception):
+                wrap_triton(kernel, output_tile=bad)
+
+    @requires_cuda_and_triton
+    def test_wrap_fusion_group_quant_epilogue_tile_eq_group(self):
+        @triton.jit
+        def tile2d_kernel(
+            x_ptr,
+            out_ptr,
+            stride_m,
+            BLOCK_M: tl.constexpr,
+            BLOCK_N: tl.constexpr,
+        ):
+            pid_n = tl.program_id(0)
+            pid_m = tl.program_id(1)
+            rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+            rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+            x = tl.load(x_ptr + rm[:, None] * stride_m + rn[None, :])
+            tl.store(out_ptr + rm[:, None] * stride_m + rn[None, :], x * 2.0)
+
+        def fn(x):
+            m, k = x.shape
+            out = torch.empty_like(x)
+            grid = (k // 128, m // 16)
+            wrap_triton(
+                tile2d_kernel,
+                output_tile=("BLOCK_M", "BLOCK_N"),
+                pid_remap=("pid_m", "pid_n"),
+            )[grid](x, out, x.stride(0), BLOCK_M=16, BLOCK_N=128)
+            g = out.view(m, k // 128, 128)
+            s = (g.abs().amax(dim=-1, keepdim=True) / 448.0).clamp(min=1e-4)
+            q = (g / s).clamp(-448.0, 448.0).view(m, k).to(torch.float8_e4m3fn)
+            return q, s.squeeze(-1)
+
+        x = torch.randn(32, 512, device="cuda")
+        ref = fn(x)
+        out, code = run_and_get_code(torch.compile(fn), x)
+        self.assertEqual(out[0].float(), ref[0].float(), atol=0.5, rtol=0.2)
+        self.assertEqual(out[1], ref[1], atol=1e-5, rtol=1e-3)
+        self.check_code(code[0], num_kernels=1, num_allocs=2, num_deallocs=1)
 
     @requires_cuda_and_triton
     def test_wrap_fusion_non_unary_fusion_eq_shape(self):
@@ -6436,6 +7137,132 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
         self.assertEqual(out, fn(x))
         self.check_code(code[0], num_kernels=2, num_allocs=2, num_deallocs=2)
 
+    @requires_cuda_and_triton
+    def test_wrap_fusion_reduction_epilogue_tile_gt_group(self):
+        @triton.jit
+        def add_kernel(in_ptr0, in_ptr1, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+            pid = tl.program_id(0)
+            offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offs < n_elements
+            tl.store(
+                out_ptr + offs,
+                tl.load(in_ptr0 + offs, mask=mask) + tl.load(in_ptr1 + offs, mask=mask),
+                mask=mask,
+            )
+
+        def make(block_size):
+            def fn(a, b, gamma):
+                grid = (triton.cdiv(a.numel(), block_size),)
+                out = torch.empty_like(a)
+                wrap_triton(add_kernel, output_tile=("BLOCK_SIZE",))[grid](
+                    a, b, out, a.numel(), BLOCK_SIZE=block_size
+                )
+                return torch.nn.functional.rms_norm(out, (out.shape[-1],), gamma)
+
+            return fn
+
+        a = torch.randn(8, 512, device="cuda")
+        b = torch.randn(8, 512, device="cuda")
+        gamma = torch.randn(512, device="cuda")
+
+        for block_size in (512, 1024, 2048):
+            torch._dynamo.reset()
+            fn = make(block_size)
+            out, code = run_and_get_code(torch.compile(fn), a, b, gamma)
+            self.assertEqual(out, fn(a, b, gamma), msg=f"BLOCK_SIZE={block_size}")
+
+    @requires_cuda_and_triton
+    def test_wrap_fusion_epilogue_sees_store_converted_value(self):
+        @triton.jit
+        def scale_kernel(in_ptr, out_ptr, n_cols, BLOCK_SIZE: tl.constexpr):
+            row = tl.program_id(0)
+            offs = tl.arange(0, BLOCK_SIZE)
+            mask = offs < n_cols
+            x = tl.load(in_ptr + row * n_cols + offs, mask=mask).to(tl.float32)
+            tl.store(out_ptr + row * n_cols + offs, x * 1.0001, mask=mask)
+
+        def fn(x):
+            out = torch.empty_like(x)
+            wrap_triton(scale_kernel, output_tile=("BLOCK_SIZE",))[(x.shape[0],)](
+                x, out, x.shape[1], BLOCK_SIZE=triton.next_power_of_2(x.shape[1])
+            )
+            amax = out.abs().amax(-1, keepdim=True).float()
+            return out.float() / amax, amax
+
+        x = torch.randn(64, 512, device="cuda", dtype=torch.bfloat16)
+        torch._dynamo.reset()
+        (y, s), code = run_and_get_code(torch.compile(fn), x)
+        y_ref, s_ref = fn(x)
+        FileCheck().check_count(".run(", 1, exactly=True).run(code[0])
+        self.assertEqual(s, s_ref, atol=0, rtol=0)
+        self.assertEqual(y, y_ref)
+
+    @requires_cuda_and_triton
+    def test_wrap_fusion_sibling_kernels_reduction_and_pointwise(self):
+        @triton.jit
+        def add_kernel(in_ptr0, in_ptr1, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+            pid = tl.program_id(0)
+            offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offs < n_elements
+            x = tl.load(in_ptr0 + offs, mask=mask)
+            y = tl.load(in_ptr1 + offs, mask=mask)
+            tl.store(out_ptr + offs, x + y, mask=mask)
+
+        def fn(a, b, c, gamma, bias):
+            grid = (triton.cdiv(a.numel(), 1024),)
+            o1 = torch.empty_like(a)
+            wrap_triton(add_kernel, output_tile=("BLOCK_SIZE",))[grid](
+                a, b, o1, a.numel(), BLOCK_SIZE=1024
+            )
+            o2 = torch.empty_like(a)
+            wrap_triton(add_kernel, output_tile=("BLOCK_SIZE",))[grid](
+                a, c, o2, a.numel(), BLOCK_SIZE=1024
+            )
+            # reduction epilogue on one, pointwise on the other
+            n1 = torch.nn.functional.rms_norm(o1, (o1.shape[-1],), gamma)
+            return n1, o2 + bias
+
+        a = torch.randn(8, 512, device="cuda")
+        b = torch.randn(8, 512, device="cuda")
+        c = torch.randn(8, 512, device="cuda")
+        gamma = torch.randn(512, device="cuda")
+        bias = torch.randn(512, device="cuda")
+
+        out, code = run_and_get_code(torch.compile(fn), a, b, c, gamma, bias)
+        self.assertEqual(out, fn(a, b, c, gamma, bias))
+
+    @requires_cuda_and_triton
+    def test_wrap_fusion_chained_kernels_shared_intermediate(self):
+        @triton.jit
+        def add_kernel(in_ptr0, in_ptr1, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+            pid = tl.program_id(0)
+            offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offs < n_elements
+            x = tl.load(in_ptr0 + offs, mask=mask)
+            y = tl.load(in_ptr1 + offs, mask=mask)
+            tl.store(out_ptr + offs, x + y, mask=mask)
+
+        def fn(a, b, res):
+            grid = (triton.cdiv(a.numel(), 1024),)
+            out = torch.empty_like(a)
+            wrap_triton(add_kernel, output_tile=("BLOCK_SIZE",))[grid](
+                a, b, out, a.numel(), BLOCK_SIZE=1024
+            )
+            h = out + res  # epilogue of kernel 1
+            x = torch.nn.functional.rms_norm(h, (h.shape[-1],), None)
+            out2 = torch.empty_like(a)
+            wrap_triton(add_kernel, output_tile=("BLOCK_SIZE",))[grid](
+                x, b, out2, a.numel(), BLOCK_SIZE=1024
+            )
+            return out2 + h  # epilogue of kernel 2; h inlined here
+
+        a = torch.randn(8, 512, device="cuda")
+        b = torch.randn(8, 512, device="cuda")
+        res = torch.randn(8, 512, device="cuda")
+
+        out, code = run_and_get_code(torch.compile(fn), a, b, res)
+        self.assertEqual(out, fn(a, b, res))
+
     # -------------------------------------------------------------------------
     # wrap_triton argument validation
     # -------------------------------------------------------------------------
@@ -6519,7 +7346,7 @@ class TestUserKernelEpilogueFusion(torch._inductor.test_case.TestCase):
 
         with self.assertRaisesRegex(
             torch._inductor.exc.InductorError,
-            "output_tile name 'WRONG' is not a kernel argument",
+            "output_tile name 'WRONG' is not a kernel parameter",
         ):
             torch.compile(fn)(torch.randn(128, device="cuda"))
 

@@ -8136,8 +8136,8 @@ class UserDefinedTritonKernel(ExternKernel):
         )
         self.kernel_idx = kernel_idx
         self.grid = grid
-        self.output_tile = output_tile
         self.pid_remap = pid_remap
+        self._set_output_tile(output_tile)
 
         kernel, configs, _, _ = self.get_kernel_and_metadata()
 
@@ -8174,14 +8174,115 @@ class UserDefinedTritonKernel(ExternKernel):
             for buf in self.mutable_args
         ]
 
-        if output_tile is not None:
-            for name in output_tile:
-                if name not in kernel_args:
+        # Without an annotation, infer the output tile from the store index.
+        # The inferred tile has no parameter names: each dimension is a
+        # placeholder, _store_block_<i>, whose per-config values come from the
+        # analysis and which the generated epilogue defines from the store
+        # pointer's shape (FusedUserTritonKernel.codegen).
+        self.inferred_tile_values: dict[str, list[int]] = {}
+        self.infer_failure: str | None = None
+        user_output_tile = output_tile
+        if (
+            self.output_tile is None
+            and config.epilogue_fusion_user_defined_triton_kernel
+            and config.user_triton_infer_output_tile
+            and len(self.mutable_args) == 1
+        ):
+            from torch._higher_order_ops.triton_symbolic import infer_output_tile
+
+            out_name = next(
+                d.name
+                for d in self.formal_accesses.read_writes.writes
+                if isinstance(kernel_args.get(d.name), TensorBox)
+            )
+            inferred, reason = infer_output_tile(
+                kernel,
+                configs,
+                kernel_args,
+                tma_descriptor_metadata,
+                self.grid,
+                out_name,
+                int(self.mutable_args[0].get_size()[-1]),
+            )
+            log.info(
+                "inferred output tile for %s: %s %s",
+                kernel.fn.__name__,  # pyrefly: ignore [missing-attribute]
+                inferred,
+                reason,
+            )
+            if inferred is not None and (inferred.contract == "2d") != (
+                pid_remap is not None
+            ):
+                # A 2D tile needs pid_remap and a 1D one must not have it.
+                reason = f"inferred {inferred.contract} tile with pid_remap={pid_remap!r}"
+                inferred = None
+            self.infer_failure = reason or None
+            if inferred is not None:
+                names = tuple(
+                    f"_store_block_{i}" for i in range(len(inferred.values[0]))
+                )
+                self.inferred_tile_values = {
+                    name: [tiles[i] for tiles in inferred.values]
+                    for i, name in enumerate(names)
+                }
+                self._set_output_tile(
+                    (1, names[0]) if inferred.contract == "row" else names
+                )
+
+        if user_output_tile is not None:
+            # Autotuned constexprs are supplied by triton.Config, not the
+            # call site, so validate against the kernel's parameters.
+            for name in user_output_tile:
+                if name == 1:
+                    continue
+                if name not in kernel.arg_names:
                     raise ValueError(
-                        f"output_tile name '{name}' is not a kernel argument. "
-                        f"Available arguments: {list(kernel_args.keys())}"
+                        f"output_tile name '{name}' is not a kernel parameter. "
+                        f"Available parameters: {list(kernel.arg_names)}"
                     )
         V.graph.register_operation(self)
+
+    def _set_output_tile(self, output_tile: tuple[Any, ...] | None) -> None:
+        # The layout a 1D tile declares (see wrap_triton): "flat" for ("T",),
+        # program p writing out.flatten()[p*T:(p+1)*T]; "row" for (1, "T"),
+        # program p writing out[p:p+1, :T]. (1, "T") is stored as the 1D tile
+        # ("T",) with tile_contract "row", so every 1D path applies and only
+        # the program-to-output mapping differs. None for 2D tiles.
+        self.tile_contract: str | None = None
+        if output_tile is not None and output_tile[0] == 1:
+            if len(output_tile) != 2 or not isinstance(output_tile[1], str):
+                raise ValueError(
+                    f"output_tile (1, name) must name one block size, got {output_tile!r}"
+                )
+            if self.pid_remap is not None:
+                raise ValueError(
+                    "pid_remap is not supported with a (1, name) output_tile"
+                )
+            output_tile = (output_tile[1],)
+            self.tile_contract = "row"
+        elif output_tile is not None and len(output_tile) == 1:
+            self.tile_contract = "flat"
+        self.output_tile = output_tile
+
+    def tile_values_per_config(self, name: str) -> list[Any]:
+        """Values a tile constexpr takes, one per launch config (a single
+        call-site kwarg applies to every config). Aligned with `self.grid`.
+        """
+        if name in self.inferred_tile_values:
+            values = self.inferred_tile_values[name]
+            if len(values) != len(self.grid):
+                raise KeyError(f"inferred '{name}' has {len(values)} configs")
+            return values
+        if name in self.kwargs:
+            return [self.kwargs[name]] * len(self.grid)
+        _, configs, _, _ = self.get_kernel_and_metadata()
+        values = [c.kwargs[name] for c in configs if name in c.kwargs]
+        if len(values) != len(self.grid):
+            raise KeyError(
+                f"constexpr '{name}' is not supplied by the call site or by "
+                f"every autotune config"
+            )
+        return values
 
     @override
     def get_read_writes(self) -> dependencies.ReadWrites:

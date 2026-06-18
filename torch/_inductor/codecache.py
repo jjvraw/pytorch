@@ -1276,8 +1276,13 @@ class FxGraphHashDetails:
                     constant_args = kernel_side_table.get_constant_args(
                         node.kwargs["constant_args_idx"]
                     )
+                    fusion_idx = node.kwargs.get("fusion_metadata_idx")
+                    fusion_metadata = (
+                        kernel_side_table.get_output_tile(fusion_idx),
+                        kernel_side_table.get_pid_remap(fusion_idx),
+                    )
                     self.user_defined_triton_source.append(
-                        (kernel_source, constant_args, configs)
+                        (kernel_source, constant_args, configs, fusion_metadata)
                     )
 
         no_tensor_inputs = not any(isinstance(x, torch.Tensor) for x in example_inputs)

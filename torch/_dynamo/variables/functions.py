@@ -3321,6 +3321,8 @@ class DynamoTritonHOPifier(TritonHOPifier):
             kernel_idx=variable.kernel_idx,
             grid=args[0],
             kernel_source=variable.kernel_source,
+            output_tile=variable.output_tile,
+            pid_remap=variable.pid_remap,
         )
 
     def call_HOP(
@@ -3379,17 +3381,22 @@ class DynamoTritonHOPifier(TritonHOPifier):
 
         constant_args_idx = kernel_side_table.add_constant_args(constant_args)
         meta = ConstDictVariable(non_constant_args, dict)
+        kwargs = {
+            "kernel_idx": variable.kernel_idx,
+            "constant_args_idx": constant_args_idx,
+            "grid": grids,
+            "tma_descriptor_metadata": tma_descriptor_metadata,
+            "kwargs": meta.as_proxy(),
+        }
+        if variable.output_tile is not None or variable.pid_remap is not None:
+            kwargs["fusion_metadata_idx"] = kernel_side_table.add_fusion_metadata(
+                variable.output_tile, variable.pid_remap
+            )
         tx.output.create_proxy(
             "call_function",
             triton_kernel_wrapper_mutation,
             (),
-            {
-                "kernel_idx": variable.kernel_idx,
-                "constant_args_idx": constant_args_idx,
-                "grid": grids,
-                "tma_descriptor_metadata": tma_descriptor_metadata,
-                "kwargs": meta.as_proxy(),
-            },
+            kwargs,
         )
 
         return VariableTracker.build(
@@ -3406,11 +3413,15 @@ class TritonKernelVariable(VariableTracker):
     kernel: "TritonKernelType"
     kernel_idx: int | None
     kernel_source: Source | None
+    output_tile: tuple[str, ...] | None
+    pid_remap: tuple[str, ...] | None
 
     def __init__(
         self, kernel: Any, kernel_idx: int | None, grid: Any, **kwargs: Any
     ) -> None:
         self.kernel_source = kwargs.pop("kernel_source", kwargs.get("source"))
+        self.output_tile = kwargs.pop("output_tile", None)
+        self.pid_remap = kwargs.pop("pid_remap", None)
         super().__init__(**kwargs)
         dynamo_triton_hopifier_singleton.init_variable(self, kernel, kernel_idx, grid)
 

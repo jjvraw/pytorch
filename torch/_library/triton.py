@@ -606,16 +606,25 @@ def wrap_triton(
 
         if output_tile is not None:
             if not isinstance(output_tile, tuple) or not all(
-                isinstance(s, str) for s in output_tile
+                isinstance(s, str) or (i == 0 and s == 1 and len(output_tile) == 2)
+                for i, s in enumerate(output_tile)
             ):
                 raise TypeError(
-                    f"output_tile must be a tuple of strings, got {output_tile!r}"
+                    "output_tile must be a tuple of strings, or (1, name) for one "
+                    f"row per program, got {output_tile!r}"
                 )
             if len(output_tile) == 0:
                 raise ValueError("output_tile must be non-empty")
+            if output_tile[0] == 1 and pid_remap is not None:
+                raise ValueError(
+                    "pid_remap is not supported with a (1, name) output_tile: "
+                    "the row is the program id"
+                )
 
         if pid_remap is not None:
-            if output_tile is None:
+            import torch._inductor.config as inductor_config
+
+            if output_tile is None and not inductor_config.user_triton_infer_output_tile:
                 raise ValueError("pid_remap requires output_tile to also be specified")
             if not isinstance(pid_remap, tuple) or not all(
                 isinstance(s, str) for s in pid_remap
@@ -624,7 +633,7 @@ def wrap_triton(
                     f"pid_remap must be a tuple of strings, got {pid_remap!r}"
                 )
 
-            if len(pid_remap) != len(output_tile):
+            if output_tile is not None and len(pid_remap) != len(output_tile):
                 raise ValueError(
                     f"pid_remap length ({len(pid_remap)}) must match "
                     f"output_tile length ({len(output_tile)})"

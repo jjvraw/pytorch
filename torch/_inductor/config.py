@@ -286,6 +286,11 @@ epilogue_fusion_first = False
 # do epilogue fusions for user defined triton kernels
 epilogue_fusion_user_defined_triton_kernel = False
 
+# enable static analysis
+user_triton_infer_output_tile = (
+    os.environ.get("TORCHINDUCTOR_USER_TRITON_INFER_OUTPUT_TILE", "0") == "1"
+)
+
 # enable pattern match+replace optimizations
 pattern_matcher = True
 

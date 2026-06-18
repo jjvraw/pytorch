@@ -2166,7 +2166,23 @@ class SIMDScheduling(BaseScheduling):
         return self.can_fuse_horizontal(node2, node1)
 
     can_fuse_vertical = can_fuse
-    can_fuse_horizontal = can_fuse
+
+    def can_fuse_horizontal(self, node1, node2):
+        """Horizontal fusion of independent nodes that share reads.
+
+        A user Triton kernel cannot take part. Its epilogue fusion is vertical,
+        into the kernel's own grid, and is decided by UserTritonSchedulerNode.can_fuse_with.
+        """
+        for n in (node1, node2):
+            if isinstance(n, scheduler.FusedUserTritonSchedulerNode) or (
+                isinstance(n, scheduler.ExternKernelSchedulerNode)
+                and isinstance(n.node, ir.UserDefinedTritonKernel)
+            ):
+                WhyNoFuse(node1, node2)(
+                    "user-defined Triton kernels do not fuse horizontally"
+                )
+                return False
+        return self.can_fuse(node1, node2)
 
     def generate_node_schedule(self, nodes, numel, rnumel):
         node_schedule: list[Any] = []

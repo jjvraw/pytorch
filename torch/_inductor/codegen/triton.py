@@ -7075,15 +7075,22 @@ class FusedUserTritonKernel(TritonKernel):
         additional_buf_args: list[tuple[str, str]],
         block_aliases: dict[str, str] | None = None,
         pid_cache: dict[str, str] | None = None,
+        reduced_tile_interleave: tuple[int, str] | None = None,
+        additional_out_args: list[tuple[str, str]] | None = None,
+        static_r0: int | None = None,
+        segment_row_groups: int | None = None,
     ) -> None:
         self.ir_node: ir.UserDefinedTritonKernel = scheduler_node.kernel_node.node
+        self.static_r0 = static_r0
+        self.segment_row_groups = segment_row_groups
+        self.reduced_tile_interleave = reduced_tile_interleave
         override_persistent = True if features.is_reduction() else None
 
         super().__init__(
             tiling,
             features=features,
             min_elem_per_thread=0,
-            optimize_mask=True,
+            optimize_mask=static_r0 is None,
             fixed_config=None,
             hint_override=None,
             is_combo_kernel=False,
@@ -7092,7 +7099,11 @@ class FusedUserTritonKernel(TritonKernel):
         )
         self.scheduler_node = scheduler_node
         self.block_aliases = block_aliases
+        self.interleave_col_vars: OrderedSet[str] = OrderedSet()
         self.additional_buf_args = {buf: param for param, buf in additional_buf_args}
+        self.additional_out_args = {
+            buf: param for param, buf in (additional_out_args or [])
+        }
 
         self.kernel_ast = ast.parse(self.ir_node.kernel_src)
         self.kernel_stores = identify_triton_stores_from_ast(self.kernel_ast)
@@ -7100,6 +7111,13 @@ class FusedUserTritonKernel(TritonKernel):
         self.original_stored_expr = ast.unparse(
             self.kernel_stores.stores[0].store_value_node
         ).replace("\n", "")
+        formal_out = next(
+            iter(scheduler_node.kernel_node.formal_writes)
+        ).name
+        orig_dtype = V.graph.get_dtype(self.ir_node.mutable_args[0].get_name())
+        self.original_stored_expr = self.original_stored_expr.replace(
+            f"{formal_out}.dtype.element_ty", triton_store_type(orig_dtype)
+        )
         self.func_def = self.kernel_stores.func_def
 
         self.new_store_cse_var: TritonCSEVariable | None = None
@@ -7112,27 +7130,103 @@ class FusedUserTritonKernel(TritonKernel):
         self.output_store_dtype: torch.dtype = writing_node.node.layout.dtype
 
     def want_no_x_dim(self) -> bool:
-        # Legality enforces len(output_tile == 1) for reduction epilogues, so
-        # the non-reduction x-dimension always collapses to XBLOCK=1.
-        return self.features.is_reduction()
+        # 1D reduction epilogues: one row per program, x collapses to
+        # XBLOCK=1. 
+        # 2D tiles keep XBLOCK = the kernel's row-tile constexpr
+        # (aliased by the scheduler), so each program reduces BLOCK_M rows.
+        return (
+            self.features.is_reduction()
+            and len(self.ir_node.output_tile or ()) == 1
+            and self.static_r0 is None
+        )
+
+    def needs_yz_grid_overflow(self, entry: IterationRangesRoot) -> bool:
+        # The fused kernel launches with the user kernel's grid, never one
+        # Inductor split across y and z, so the overflow form of the pid
+        # (program_id(1) + program_id(2) * num_programs(1)) does not apply,
+        # and would miss the pid_remap entries keyed on tl.program_id(1).
+        return False
+
+    def iteration_ranges_codegen_header(
+        self,
+        entry: IterationRangesRoot,
+        code: IndentedBuffer,
+    ) -> None:
+        if (
+            entry.prefix != "x"
+            or entry.grid_dim is None
+            or entry.is_loop
+            or entry.has_custom_codegen_header()
+            or (
+                self.segment_row_groups is None
+                and self.reduced_tile_interleave is None
+            )
+        ):
+            return super().iteration_ranges_codegen_header(entry, code)
+        step = (
+            str(self.segment_row_groups)
+            if self.segment_row_groups is not None
+            else "XBLOCK"
+        )
+        if entry.tensor_dim is not None:
+            line = f"xoffset + {self.iteration_ranges_ranges_code(entry)}"
+        else:
+            line = self.iteration_ranges_scalar_code(entry, "xoffset")
+        code.writelines(
+            [
+                f"xoffset = {self.iteration_ranges_get_pid(entry)} * {step}",
+                f"{entry.name} = {line}",
+            ]
+        )
+        if self.reduced_tile_interleave is not None:
+            n_tiles, pid_var = self.reduced_tile_interleave
+            code.writeline(f"{entry.name} = {entry.name} * {n_tiles} + {pid_var}")
+        if self._has_constant_mask(entry):
+            code.writeline(self.create_constant_mask(entry))
+        else:
+            code.writeline(f"{entry.mask_name()} = {entry.name} < xnumel")
+        if self.segment_row_groups is not None:
+            code.writeline(
+                f"{entry.mask_name()} = {entry.mask_name()} & "
+                f"(({entry.name} - xoffset) < {self.segment_row_groups})"
+            )
 
     def _get_persistent_RBLOCK(self, rnumel) -> int:
+        if self.static_r0 is not None:
+            return self.static_r0
         if self.ir_node.output_tile:
-            # For now, only allow 1d persistent reductions, hence len(grid) == 1.
-            assert len(self.ir_node.output_tile) == 1
-            return int(self.ir_node.kwargs[self.ir_node.output_tile[0]])
-        raise AssertionError(
-            "Reduction epilogue fusion requires an annotated output_tile on the user kernel"
-        )
+            assert len(self.ir_node.output_tile) in (1, 2)
+            return int(
+                max(
+                    self.ir_node.tile_values_per_config(
+                        self.ir_node.output_tile[-1]
+                    )
+                )
+            )
 
     def load(self, name: str, index: sympy.Expr) -> TritonCSEVariable:
         assert len(self.ir_node.mutable_args) == 1
         if name == self.ir_node.mutable_args[0].get_name():
             # Replace loads of the mutation buffer with the value the user
-            # kernel computed (the original tl.store expression).
-            loaded_expr = self.original_stored_expr
-            indexing = self.indexing(index)
+            # kernel computed (the original tl.store expression), converted to
+            # the buffer's dtype as tl.store would convert it. 
             dtype = V.graph.get_dtype(name)
+            loaded_expr = f"({self.original_stored_expr}).to({triton_type(dtype)})"
+            if (
+                dtype in (torch.float16, torch.bfloat16)
+                and config.triton.codegen_upcast_to_fp32
+            ):
+                # As for any other load: the epilogue's ops expect FP32
+                # operands. The value is already rounded to the buffer's dtype above.
+                loaded_expr += ".to(tl.float32)"
+                dtype = torch.float32
+            if self.static_r0 is not None:
+                # Segmented: the kernel's flat tile viewed as
+                # (groups, group_width) for the epilogue's block shape.
+                loaded_expr = (
+                    f"tl.reshape({loaded_expr}, [XBLOCK, R0_BLOCK])"
+                )
+            indexing = self.indexing(index)
             if indexing.expand_shape:
                 shape = indexing.expand_shape
             else:
@@ -7180,27 +7274,97 @@ class FusedUserTritonKernel(TritonKernel):
                 dtype=self.output_store_dtype,
                 shape=value.shape,
             )
+        elif name in self.additional_out_args:
+            # a real store to its own buffer, one value per reduction group.
+            param_name = self.additional_out_args[name]
+            indexing = self.indexing(index, block_ptr=False)
+            self.compute.writeline(
+                f"tl.store({param_name} + ({indexing.index_str}), "
+                f"{value}, {indexing.mask_str})"
+            )
         else:
             assert isinstance(value, TritonCSEVariable)
             self.intermediate_cse_vars[name] = value
 
     def store_reduction(self, name: str, index: sympy.Expr, value: CSEVariable) -> None:
-        # The user-original tl.store pointer/mask are valid (checked in scheduler), and
-        # only the value operand is replaced via AST rewriting. We may share the same
-        # path as `self.store` here.
+        # The fused kernel is always a persistent reduction, so the reduced
+        # value is available in-line (no post-loop store needed) and can go
+        # through the same three paths as a pointwise store.
         self.store(name, index, value)
 
     def codegen_new_params(self) -> None:
         assert self.func_def is not None
-        new_args = [ast.arg(arg=p) for p in self.additional_buf_args.values()]
+        new_args = [
+            ast.arg(arg=p)
+            for p in itertools.chain(
+                self.additional_buf_args.values(),
+                self.additional_out_args.values(),
+            )
+        ]
         self.func_def.args.args[:0] = new_args
+
+    def _alias_rblock(self, lines: list[str]) -> list[str]:
+        """Replace the emitted R0_BLOCK literal with the kernel's own
+        constexpr nameh.
+        """
+        if not self.ir_node.output_tile or self.static_r0 is not None:
+            return lines
+        name = self.ir_node.output_tile[-1]
+        out = []
+        for line in lines:
+            stripped = line.lstrip()
+            if stripped.startswith("R0_BLOCK: tl.constexpr ="):
+                indent = line[: len(line) - len(stripped)]
+                out.append(f"{indent}R0_BLOCK: tl.constexpr = {name}")
+            else:
+                out.append(line)
+        return out
+
+    def _interleave_xindex(self, lines: list[str]) -> list[str]:
+        if self.reduced_tile_interleave is None:
+            return lines
+        n_tiles, pid_var = self.reduced_tile_interleave
+
+        col_rhs = (f"(xindex % {n_tiles})", f"xindex % {n_tiles}")
+        out = []
+        for line in lines:
+            var, _, rhs = line.strip().partition(" = ")
+            if rhs in col_rhs and var[:1] == "x" and var[1:].isdigit():
+                indent = line[: len(line) - len(line.lstrip())]
+                out.append(f"{indent}{var} = {pid_var}")
+                self.interleave_col_vars.add(var)
+                continue
+            out.append(line)
+        return out
+
+    def _unmask_col_loads(self, lines: list[str]) -> list[str]:
+        # TODO: Extremely hacky. Fix.
+        if not self.interleave_col_vars:
+            return lines
+        import re
+
+        load = re.compile(r"tl\.load\((\w+) \+ \((.*?)\), ([^,)]+)([,)])")
+        out = []
+        for line in lines:
+            m = load.search(line)
+            if m:
+                names = set(re.findall(r"[A-Za-z_]\w*", m.group(2)))
+                if all(
+                    n in self.interleave_col_vars or re.fullmatch(r"r\d+_\d+", n)
+                    for n in names
+                ):
+                    terms = [t for t in m.group(3).split(" & ") if t != "xmask"]
+                    mask = " & ".join(terms) if terms else "None"
+                    line = (
+                        line[: m.start(3)] + mask + line[m.end(3) :]
+                    )
+            out.append(line)
+        return out
 
     def codegen_aliases(self) -> list[str]:
         if not self.block_aliases:
             return []
 
-        # Aliases are injected at the top of the function body, so use the
-        # function body's indentation level, not the store's col_offset
         assert self.func_def is not None and self.func_def.body
         body_indent = " " * self.func_def.body[0].col_offset
         aliases = []
@@ -7229,14 +7393,24 @@ class FusedUserTritonKernel(TritonKernel):
         with self:
             for sn in self.scheduler_node.epilogue.get_nodes():
                 assert isinstance(sn, SchedulerNode)
-                index_vars = self.split_and_set_ranges(sn.get_ranges())
-                sn.codegen(index_vars)
+                ranges = sn.get_ranges()
+                node_is_x_only = (
+                    not ranges[1]
+                    and V.graph.sizevars.statically_known_equals(
+                        sympy_product(ranges[0]), self.numels["x"]
+                    )
+                )
+                if self.inside_reduction and node_is_x_only:
+                    with self.disable_reduction():
+                        sn.codegen(self.split_and_set_ranges(ranges))
+                else:
+                    sn.codegen(self.split_and_set_ranges(ranges))
 
         indentations = " " * self.kernel_stores.stores[0].store_node.col_offset
         load_lines = [indentations + l for l in self.loads.get_lines_ref()]
         compute_lines = [indentations + l for l in self.compute.get_lines_ref()]
 
-        if self.additional_buf_args:
+        if self.additional_buf_args or self.additional_out_args:
             self.codegen_new_params()
 
         def _replace_arg(call_node, arg_name, positional_index, new_arg):
@@ -7251,11 +7425,23 @@ class FusedUserTritonKernel(TritonKernel):
             assert replaced, f"Failed to replace '{arg_name}' in tl.store call"
 
         assert self.new_store_cse_var is not None
+        if self.static_r0 is not None:
+            # Segmented: bridge the epilogue's (XBLOCK, R0_BLOCK) block back
+            # to the kernel's flat tile shape at the store site.
+            store_value_ast = (
+                ast.parse(
+                    f"tl.reshape({self.new_store_cse_var.name}, "
+                    "[XBLOCK * R0_BLOCK])",
+                    mode="eval",
+                ).body
+            )
+        else:
+            store_value_ast = ast.Name(self.new_store_cse_var.name)
         _replace_arg(
             self.kernel_stores.stores[0].store_node,
             "value",
             1,
-            ast.Name(self.new_store_cse_var.name),
+            store_value_ast,
         )
         src_with_store_replaced = ast.unparse(self.kernel_ast)
         src_lines = src_with_store_replaced.splitlines()
@@ -7267,16 +7453,38 @@ class FusedUserTritonKernel(TritonKernel):
             numel_buf = IndentedBuffer()
             self.codegen_static_numels(numel_buf)
             numel_lines = [indentations + l for l in numel_buf.get_lines_ref()]
+            numel_lines = self._alias_rblock(numel_lines)
             body_lines = [indentations + l for l in self.body.get_lines_ref()]
+            body_lines = self._alias_rblock(self._interleave_xindex(body_lines))
             indexing_lines = [
                 indentations + l for l in self.indexing_code.get_lines_ref()
             ]
+            indexing_lines = self._interleave_xindex(indexing_lines)
+            load_lines = self._unmask_col_loads(load_lines)
             assert kernel_stores.func_def is not None
             def_line_index = kernel_stores.func_def.lineno - 1
+            if self.ir_node.inferred_tile_values:
+                # An inferred tile has no parameter names to alias. Define
+                # each placeholder from the store pointer's block shape, which
+                # Triton resolves per config, and alias at the store, where
+                # that pointer is in scope.
+                pointer = ast.unparse(kernel_stores.stores[0].store_pointer_node)
+                head_lines: list[str] = []
+                store_lines = [
+                    f"{indentations}{name}: tl.constexpr = ({pointer}).shape[{i}]"
+                    for i, name in enumerate(self.ir_node.inferred_tile_values)
+                ] + [
+                    f"{indentations}{varname}: tl.constexpr = {alias}"
+                    for varname, alias in self.block_aliases.items()
+                ]
+            else:
+                head_lines = self.codegen_aliases()
+                store_lines = []
             new_src_lines = (
                 src_lines[: def_line_index + 1]
-                + self.codegen_aliases()
+                + head_lines
                 + src_lines[def_line_index + 1 : store_line_index]
+                + store_lines
                 + numel_lines
                 + body_lines
                 + indexing_lines

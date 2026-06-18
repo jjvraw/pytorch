@@ -3089,9 +3089,39 @@ class UserTritonSchedulerNode(ExternKernelSchedulerNode):
                 )
             ]
             if len(epilogue_snodes) != 1:
-                why("fused epilogue introduces more than one materialized store")
-                return False
-            writing_node = epilogue_snodes[0]
+                # Aux outputs (e.g. dynamic-quant scales): a reduction
+                # epilogue may keep one value per reduction group live in its
+                # own small buffer, alongside exactly one full-width writer
+                # that aliases the kernel's store. Group numel comes from the
+                # fused node's group; each aux writer's numel must equal it.
+                _, (numel2, rnumel2) = node2.group
+                main_snodes = []
+                aux_ok = True
+                for sn in epilogue_snodes:
+                    if not (
+                        isinstance(sn, SchedulerNode)
+                        and isinstance(sn.node, ComputedBuffer)
+                    ):
+                        aux_ok = False
+                        break
+                    sn_numel = sympy_product(sn.node.layout.size)
+                    if V.graph.sizevars.statically_known_equals(
+                        sn_numel, numel2 * rnumel2
+                    ):
+                        main_snodes.append(sn)
+                    elif not V.graph.sizevars.statically_known_equals(
+                        sn_numel, numel2
+                    ):
+                        aux_ok = False
+                        break
+                if not aux_ok or len(main_snodes) != 1:
+                    why(
+                        "fused epilogue introduces more than one materialized store"
+                    )
+                    return False
+                writing_node = main_snodes[0]
+            else:
+                writing_node = epilogue_snodes[0]
         else:
             writing_node = node2
 
@@ -3148,6 +3178,12 @@ class UserTritonSchedulerNode(ExternKernelSchedulerNode):
             why("epilogue of user's Triton kernel is not Pointwise")
             return False
 
+        # The fused kernel computes each element of the epilogue where the
+        # user kernel stored the corresponding element of its output, so every
+        # read of that output must be at the element's own position.
+        if not self._epilogue_reads_output_in_place(node2, writing_node, why):
+            return False
+
         # The epilogue may require additional index expressions.
         # If the user has provided the dimensions of the "output tile", we may be able to fuse.
         if self.output_tile:
@@ -3155,38 +3191,144 @@ class UserTritonSchedulerNode(ExternKernelSchedulerNode):
 
             node_schedule = node2.get_nodes()
             _, (numel_ep, rnumel_ep) = node2.group
-            # TODO(jjvraw): Do we need to be explicit here about reductions? Or is it implied via
-            # FusedSchedulerNode.
-            if isinstance(node2, FusedSchedulerNode) and any(
-                isinstance(sn, SchedulerNode)
-                and isinstance(sn.node, ComputedBuffer)
-                and isinstance(sn.node.data, ir.Reduction)
-                for sn in node2.snodes
-            ):
-                # Reduction intermediates require a 1D tile large enough for a persistent
-                # reduction (single pass over the full reduction width).
-                if len(self.output_tile) != 1:
-                    why("reduction epilogue fusion only supports a 1D output_tile")
-                    return False
-                tile_val = self.node.kwargs[self.output_tile[0]]
-                if not V.graph.sizevars.statically_known_geq(tile_val, rnumel_ep):
-                    why("user kernel does not support 1d persistent reduction")
-                    return False
+            # Match the group-based reduction test used by
+            # FusedUserTritonSchedulerNode.codegen so legality vets the same
+            # path codegen will take (a bare reduction SchedulerNode has no
+            # FusedSchedulerNode wrapper but still codegens as a reduction).
+            is_reduction_ep = not V.graph.sizevars.statically_known_equals(
+                rnumel_ep, sympy.S.One
+            )
             k = len(self.output_tile)
+            if is_reduction_ep:
+                if k not in (1, 2):
+                    why("reduction epilogue fusion supports 1D/2D output_tile only")
+                    return False
+                # Emission is name-aliased and masks compare against data
+                # extents, so autotune configs may vary freely -- but each
+                # config must satisfy the structural proofs (masks cannot
+                # conjure lanes that were never loaded).
+                try:
+                    tile_vals = self.node.tile_values_per_config(
+                        self.output_tile[-1]
+                    )
+                except KeyError:
+                    why("output_tile constexpr not supplied by every config")
+                    return False
+                last_dim = self.node.mutable_args[0].shape[-1]
+                is_full_row = V.graph.sizevars.statically_known_equals(
+                    rnumel_ep, last_dim
+                )
+                if k == 1:
+                    # Which elements a program holds is the declared mapping,
+                    # confirmed against the grid; codegen numbers the groups by
+                    # it, so a mapping that cannot be confirmed must not fuse.
+                    contract = self.pointwise_tile_contract(numel_ep * rnumel_ep)
+                    if contract is None:
+                        why(
+                            "cannot statically prove how output_tile programs map "
+                            "onto the output (declared flat or row, confirmed by "
+                            "the grid)"
+                        )
+                        return False
+                    if (
+                        is_full_row
+                        and contract == "flat"
+                        and not all(
+                            V.graph.sizevars.statically_known_equals(
+                                tv % last_dim, 0
+                            )
+                            for tv in tile_vals
+                        )
+                    ):
+                        # Flat chunks that are not whole rows split a row
+                        # between two programs.
+                        why("flat output_tile chunks do not hold whole rows")
+                        return False
+                if is_full_row:
+                    if not all(
+                        V.graph.sizevars.statically_known_geq(tv, rnumel_ep)
+                        for tv in tile_vals
+                    ):
+                        why("a config's tile does not cover the reduction width")
+                        return False
+                elif k == 1:
+                    if not (
+                        V.graph.sizevars.statically_known_equals(
+                            last_dim % rnumel_ep, 0
+                        )
+                        and all(
+                            V.graph.sizevars.statically_known_equals(
+                                tv % rnumel_ep, 0
+                            )
+                            for tv in tile_vals
+                        )
+                    ):
+                        why(
+                            "segmented reduction groups must evenly divide "
+                            "both the output row and every config's tile"
+                        )
+                        return False
+                if k == 2:
+                    shape = self.node.mutable_args[0].shape
+                    c_flat = sympy_product(shape[1:])
+                    if not all(
+                        V.graph.sizevars.statically_known_equals(rnumel_ep, tv)
+                        and V.graph.sizevars.statically_known_equals(
+                            c_flat % tv, 0
+                        )
+                        for tv in tile_vals
+                    ):
+                        why("reduction group must equal the tile's last dim")
+                        return False
+                    if not V.graph.sizevars.statically_known_equals(
+                        numel_ep * rnumel_ep, shape[0] * c_flat
+                    ):
+                        why("output rows are not whole tile column-slabs")
+                        return False
+                    if not self.node.pid_remap:
+                        # codegen resolves both pids via pid_remap (works for
+                        # swizzled 1D grids where pids are computed vars).
+                        why("2D reduction epilogue requires pid_remap")
+                        return False
+            elif k == 1 and any(
+                self.epilogue_requires_indexing(typing.cast(SchedulerNode, sn))
+                for sn in node_schedule
+            ):
+                contract = self.pointwise_tile_contract(numel_ep)
+                if contract is None:
+                    why(
+                        "cannot statically prove how output_tile programs map "
+                        "onto the output (neither flat chunks nor padded rows)"
+                    )
+                    return False
+                if contract == "row":
+                    # Vet the tiling codegen will actually use: one program
+                    # per row, tile spanning the (padded) last dimension.
+                    last_dim = self.node.mutable_args[0].shape[-1]
+                    numel_ep = FloorDiv(numel_ep, last_dim)
+                    rnumel_ep = last_dim
+            # Reductions always tile as (rows, reduction) regardless of k;
+            # the pointwise k>1 case tiles by the output's trailing dims.
             tiling = (
-                SIMDScheduling.create_tiling([numel_ep], [rnumel_ep])
-                if k == 1
-                else SIMDScheduling.create_tiling(
+                SIMDScheduling.create_tiling(
                     list(self.node.mutable_args[0].shape[-k:]), [rnumel_ep]
                 )
+                if (k > 1 and not is_reduction_ep)
+                else SIMDScheduling.create_tiling([numel_ep], [rnumel_ep])
             )
-            if not SIMDScheduling.tiling_is_compatible(
-                # pyrefly: ignore [bad-argument-type]
-                node_schedule,
-                numel_ep,
-                rnumel_ep,
-                tiling,
-            ):
+            from torch._inductor.codegen.simd import CantSplit
+
+            try:
+                tiling_ok = SIMDScheduling.tiling_is_compatible(
+                    # pyrefly: ignore [bad-argument-type]
+                    node_schedule,
+                    numel_ep,
+                    rnumel_ep,
+                    tiling,
+                )
+            except (AssertionError, CantSplit):
+                tiling_ok = False
+            if not tiling_ok:
                 why(
                     "epilogue iteration space is incompatible with output_tile dimensions"
                 )
@@ -3201,11 +3343,18 @@ class UserTritonSchedulerNode(ExternKernelSchedulerNode):
         layout1 = self.node.mutable_args[0].layout
         layout2 = writing_node.node.layout
         assert isinstance(layout1, ir.Layout) and isinstance(layout2, ir.Layout)
-        if (
-            layout1.size != layout2.size
-            or layout1.stride != layout2.stride
-            or layout1.device != layout2.device
-        ):
+        same_exact = (
+            layout1.size == layout2.size and layout1.stride == layout2.stride
+        )
+
+        same_storage = (
+            V.graph.sizevars.statically_known_equals(
+                sympy_product(layout1.size), sympy_product(layout2.size)
+            )
+            and ir.is_contiguous_strides_for_shape(layout1.stride, layout1.size)
+            and ir.is_contiguous_strides_for_shape(layout2.stride, layout2.size)
+        )
+        if layout1.device != layout2.device or not (same_exact or same_storage):
             why("user's Triton kernel and epilogue have different buffer layouts")
             return False
 
@@ -3219,9 +3368,6 @@ class UserTritonSchedulerNode(ExternKernelSchedulerNode):
             [written_buffer_name, real_written_buffer_name]
         )
 
-        # Exclude nodes that are part of this fusion attempt.
-        # For a FusedSchedulerNode epilogue, also exclude its constituent snodes since
-        # they appear individually in scheduler.nodes but will be consumed by the fusion.
         fusion_node_set: OrderedSet[BaseSchedulerNode] = OrderedSet([self, node2])
         if isinstance(node2, FusedSchedulerNode):
             fusion_node_set.update(node2.snodes)
@@ -3242,6 +3388,61 @@ class UserTritonSchedulerNode(ExternKernelSchedulerNode):
             return False
 
         return self.scheduler.can_fuse_vertical(self, node2)
+
+    def _epilogue_reads_output_in_place(
+        self,
+        node2: BaseSchedulerNode,
+        writing_node: SchedulerNode,
+        why: WhyNoFuse,
+    ) -> bool:
+        written = self.node.mutation_outputs[0].name
+        base_names = OrderedSet(
+            [written, self.scheduler.mutation_real_name.get(written, written)]
+        )
+        layout = self.node.mutable_args[0].layout
+        assert isinstance(layout, ir.Layout)
+        contiguous = ir.is_contiguous_strides_for_shape(layout.stride, layout.size)
+
+        # The writing node replaces the output element by element: its read of
+        # the output and its write must index the same element (#184248).
+        writes = [
+            d for d in writing_node.read_writes.writes if isinstance(d, MemoryDep)
+        ]
+        if len(writes) != 1:
+            why("epilogue's writing node does not have a single MemoryDep write")
+            return False
+        write_dep = writes[0]
+
+        for sn in node2.get_nodes():
+            for dep in sn.read_writes.reads:
+                if dep.name not in base_names:
+                    continue
+                if not isinstance(dep, MemoryDep):
+                    why("epilogue reads the output without an index")
+                    return False
+                if sn is writing_node and (
+                    dep.index != write_dep.index or dep.size != write_dep.size
+                ):
+                    why("epilogue's read and write indices differ")
+                    return False
+
+                if sn is not writing_node:
+                    if not contiguous:
+                        why("epilogue reads a non-contiguous output in a second node")
+                        return False
+                    row_major = sympy.S.Zero
+                    stride = sympy.S.One
+                    for var, size in reversed(
+                        list(zip(dep.var_names, dep.size, strict=True))
+                    ):
+                        row_major = row_major + var * stride
+                        stride = stride * size
+                    if not V.graph.sizevars.statically_known_equals(
+                        dep.index, row_major
+                    ):
+                        why("epilogue reads the output out of row-major order")
+                        return False
+        return True
 
     def epilogue_requires_indexing(self, node2: SchedulerNode) -> bool:
         # The epilogue can only read from the output buffer.
@@ -3268,6 +3469,49 @@ class UserTritonSchedulerNode(ExternKernelSchedulerNode):
 
         return False
 
+    def pointwise_tile_contract(self, numel_ep: sympy.Expr) -> str | None:
+        """
+        The program-to-output mapping a 1D output_tile declares, checked
+        against the launch grid of every config:
+
+          "flat": declared by ("T",). 
+          "row":  declared by (1, "T"). 
+
+        """
+        declared = self.node.tile_contract
+        if declared is None:
+            return None
+        sizevars = V.graph.sizevars
+        try:
+            tile_vals = self.node.tile_values_per_config(self.output_tile[0])
+        except KeyError:
+            return None
+        last_dim = self.node.mutable_args[0].shape[-1]
+
+        def confirm(tile_val, grid):
+            # A 1D tile has no meaning for further grid dimensions.
+            if any(not sizevars.statically_known_equals(g, 1) for g in grid[1:]):
+                return False
+            grid0 = grid[0]
+            flat = sizevars.statically_known_geq(
+                grid0 * tile_val, numel_ep
+            ) and sizevars.statically_known_lt((grid0 - 1) * tile_val, numel_ep)
+            row = sizevars.statically_known_equals(
+                grid0 * last_dim, numel_ep
+            ) and sizevars.statically_known_geq(tile_val, last_dim)
+            if declared == "row":
+                return row
+            # Flat and row name the same elements when a tile is exactly one
+            # row, or when there is a single program.
+            same = sizevars.statically_known_equals(
+                tile_val, last_dim
+            ) or sizevars.statically_known_equals(grid0, 1)
+            return flat and (same or not row)
+
+        if all(confirm(tv, grid) for tv, grid in zip(tile_vals, self.node.grid)):
+            return declared
+        return None
+
 
 class FusedUserTritonSchedulerNode(FusedSchedulerNode):
     """A fused scheduler node combining a UserTritonSchedulerNode with an epilogue."""
@@ -3288,10 +3532,12 @@ class FusedUserTritonSchedulerNode(FusedSchedulerNode):
         self.epilogue = epilogue
         self.min_order = self.kernel_node.min_order
         # pyrefly: ignore[bad-assignment]
-        self.outputs = self.writing_node.get_outputs()
+        self.outputs = list(self.writing_node.get_outputs())
+        for aux in self.aux_writing_nodes:
+            self.outputs.extend(aux.get_outputs())
 
     @functools.cached_property
-    def writing_node(self) -> SchedulerNode:
+    def _epilogue_writers(self) -> tuple[SchedulerNode, list[SchedulerNode]]:
         ep_names = OrderedSet(sn.get_name() for sn in self.epilogue.get_nodes())
         writers = [
             sn
@@ -3301,8 +3547,28 @@ class FusedUserTritonSchedulerNode(FusedSchedulerNode):
                 for n in sn.get_buffer_names()
             )
         ]
-        assert len(writers) == 1
-        return typing.cast(SchedulerNode, writers[0])
+        if len(writers) == 1:
+            return typing.cast(SchedulerNode, writers[0]), []
+        _, (numel_ep, rnumel_ep) = self.epilogue.group
+        main = [
+            sn
+            for sn in writers
+            if isinstance(sn.node, ir.ComputedBuffer)
+            and V.graph.sizevars.statically_known_equals(
+                sympy_product(sn.node.layout.size), numel_ep * rnumel_ep
+            )
+        ]
+        assert len(main) == 1, "epilogue must have exactly one full-width writer"
+        aux = [typing.cast(SchedulerNode, sn) for sn in writers if sn is not main[0]]
+        return typing.cast(SchedulerNode, main[0]), aux
+
+    @functools.cached_property
+    def writing_node(self) -> SchedulerNode:
+        return self._epilogue_writers[0]
+
+    @property
+    def aux_writing_nodes(self) -> list[SchedulerNode]:
+        return self._epilogue_writers[1]
 
     @classmethod
     def epilogue_fuse(
@@ -3346,56 +3612,150 @@ class FusedUserTritonSchedulerNode(FusedSchedulerNode):
         is_reduction_ep = not V.graph.sizevars.statically_known_equals(
             rnumel, sympy.S.One
         )
+
+        mutation_real_name = self.kernel_node.scheduler.mutation_real_name
+
+        def real(name: str) -> str:
+            return mutation_real_name.get(name, name)
+
+        mutated_name = ir_node.mutation_outputs[0].name
+        excluded_names = (
+            OrderedSet([mutated_name, real(mutated_name)])
+            | self.epilogue.get_buffer_names()
+        )
+        external_reads = OrderedSet(
+            real(d.name)
+            for sn in epilogue_nodes
+            for d in sn.read_writes.reads
+            if d.name not in excluded_names and real(d.name) not in excluded_names
+        )
+        additional_args = [
+            (f"_fused_in_ptr{i}", name) for i, name in enumerate(external_reads)
+        ]
+
+        aux_buf_names = []
+        for sn in self.aux_writing_nodes:
+            names = [
+                n
+                for n in sn.get_buffer_names()
+                if n not in V.graph.removed_buffers
+            ]
+            assert len(names) == 1, "aux epilogue writer must own one buffer"
+            aux_buf_names.append(names[0])
+        additional_out_args = [
+            (f"_fused_out_ptr{i}", name) for i, name in enumerate(aux_buf_names)
+        ]
+
+        epilogue_needs_indexing = any(
+            self.kernel_node.epilogue_requires_indexing(sn) for sn in epilogue_nodes
+        )
+        reduced_tile_interleave: tuple[int, str] | None = None
+        static_r0: int | None = None
+        segment_row_groups: int | None = None
+        if is_reduction_ep:
+            tiling = SIMDScheduling.create_tiling([numel_ep], [rnumel])
+            if ir_node.output_tile and len(ir_node.output_tile) == 2:
+                # 2D tile: x dim = the tile's row axis, so XBLOCK is the kernel's own row-tile constexpr.
+                # R0_BLOCK (last tile dim) is resolved in _get_persistent_RBLOCK.
+                block_aliases: dict[str, str] | None = {
+                    "XBLOCK": ir_node.output_tile[0]
+                }
+                # A program's reduction groups are strided in x whenever the
+                # reduced axis spans multiple tiles: x = row * n_tiles + pid_n
+                # (legality guarantees one group per tile column-slab, and
+                # that every autotune config agrees on this tile value).
+                tile_n = int(
+                    ir_node.tile_values_per_config(ir_node.output_tile[-1])[0]
+                )
+                c_flat = V.graph.sizevars.simplify(
+                    sympy_product(ir_node.mutable_args[0].shape[1:])
+                )
+                n_tiles = int(c_flat) // tile_n
+                if n_tiles > 1:
+                    assert ir_node.pid_remap  # enforced by legality
+                    reduced_tile_interleave = (n_tiles, ir_node.pid_remap[-1])
+            else:
+                last_dim = ir_node.mutable_args[0].shape[-1]
+                if V.graph.sizevars.statically_known_equals(rnumel, last_dim):
+                    # 1D full row. One row per program only when the tile is
+                    # exactly the row
+                    ld = int(V.graph.sizevars.guarding_hint_or_throw(last_dim))
+                    try:
+                        tiles = (
+                            ir_node.tile_values_per_config(ir_node.output_tile[-1])
+                            if ir_node.output_tile
+                            else []
+                        )
+                    except KeyError:
+                        tiles = []
+
+                    if (
+                        tiles
+                        and self.kernel_node.pointwise_tile_contract(numel_ep * rnumel)
+                        == "flat"
+                        and all(int(tv) > ld and int(tv) % ld == 0 for tv in tiles)
+                    ):
+                        static_r0 = ld
+                        block_aliases = {
+                            "XBLOCK": f"({ir_node.output_tile[-1]}) // {ld}"
+                        }
+                    else:
+                        block_aliases = {}
+                else:
+                    assert ir_node.output_tile
+
+                    static_r0 = int(V.graph.sizevars.guarding_hint_or_throw(rnumel))
+                    if (
+                        self.kernel_node.pointwise_tile_contract(numel_ep * rnumel)
+                        == "row"
+                    ):
+                        segment_row_groups = (
+                            int(V.graph.sizevars.guarding_hint_or_throw(last_dim))
+                            // static_r0
+                        )
+                    block_aliases = {
+                        "XBLOCK": f"({ir_node.output_tile[-1]}) // {static_r0}"
+                    }
+        elif ir_node.output_tile:
+            k = len(ir_node.output_tile)
+            contract = (
+                self.kernel_node.pointwise_tile_contract(numel_ep)
+                if k == 1 and epilogue_needs_indexing
+                else None
+            )
+            if contract == "row":
+                last_dim = ir_node.mutable_args[0].shape[-1]
+                numel_ep = FloorDiv(numel_ep, last_dim)
+                rnumel = last_dim
+                block_aliases = {}
+                tiling = SIMDScheduling.create_tiling([numel_ep], [rnumel])
+            else:
+                block_aliases = dict(
+                    zip(
+                        ["XBLOCK", "YBLOCK", "ZBLOCK"][:k],
+                        reversed(ir_node.output_tile),
+                    )
+                )
+                if k == 1:
+                    tiling = SIMDScheduling.create_tiling([numel_ep], [sympy.S.One])
+                else:
+                    tiling = SIMDScheduling.create_tiling(
+                        list(ir_node.mutable_args[0].shape[-k:]), [sympy.S.One]
+                    )
+        else:
+            block_aliases = None
+            tiling = SIMDScheduling.create_tiling([numel_ep], [sympy.S.One])
+
         kernel_features = SIMDKernelFeatures(
             # pyrefly: ignore [bad-argument-type]
             epilogue_nodes,
             numel_ep,
             reduction_numel=rnumel,
         )
-
-        excluded_names = (
-            OrderedSet([ir_node.mutation_outputs[0].name])
-            | self.epilogue.get_buffer_names()
-        )
-        external_reads = OrderedSet(
-            d.name
-            for sn in epilogue_nodes
-            for d in sn.read_writes.reads
-            if d.name not in excluded_names
-        )
-        additional_args = [
-            (f"_fused_in_ptr{i}", name) for i, name in enumerate(external_reads)
-        ]
-
-        epilogue_needs_indexing = any(
-            self.kernel_node.epilogue_requires_indexing(sn) for sn in epilogue_nodes
-        )
-        if is_reduction_ep:
-            # Only 1D-grid reductions are supported: XBLOCK=1, no tile alias needed.
-            block_aliases: dict[str, str] | None = {}
-            tiling = SIMDScheduling.create_tiling([numel_ep], [rnumel])
-        elif ir_node.output_tile:
-            k = len(ir_node.output_tile)
-            # output_tile is specified in tensor dimension order (outermost first),
-            # but Inductor's x/y convention is innermost-first.
-            block_aliases = dict(
-                zip(["XBLOCK", "YBLOCK", "ZBLOCK"][:k], reversed(ir_node.output_tile))
-            )
-            if k == 1:
-                tiling = SIMDScheduling.create_tiling([numel_ep], [sympy.S.One])
-            else:
-                tiling = SIMDScheduling.create_tiling(
-                    list(ir_node.mutable_args[0].shape[-k:]), [sympy.S.One]
-                )
-        else:
-            block_aliases = None
-            tiling = SIMDScheduling.create_tiling([numel_ep], [sympy.S.One])
-
         pass_aliases = (
             block_aliases if (epilogue_needs_indexing or is_reduction_ep) else None
         )
-        # pid_remap is also in tensor dimension order (outermost first), reverse
-        # to match Inductor's grid dim ordering (dim 0 = x = innermost).
+
         pid_cache = (
             {
                 f"tl.program_id({i})": name
@@ -3404,6 +3764,13 @@ class FusedUserTritonSchedulerNode(FusedSchedulerNode):
             if ir_node.pid_remap
             else {}
         )
+        if (
+            is_reduction_ep
+            and ir_node.pid_remap
+            and ir_node.output_tile
+            and len(ir_node.output_tile) == 2
+        ):
+            pid_cache = {"tl.program_id(0)": ir_node.pid_remap[0]}
         fused_user_kernel = FusedUserTritonKernel(
             tiling,
             kernel_features,
@@ -3411,11 +3778,20 @@ class FusedUserTritonSchedulerNode(FusedSchedulerNode):
             additional_args,
             block_aliases=pass_aliases,
             pid_cache=pid_cache,
+            reduced_tile_interleave=reduced_tile_interleave,
+            additional_out_args=additional_out_args,
+            static_r0=static_r0,
+            segment_row_groups=segment_row_groups,
         )
         new_kernel_src = fused_user_kernel.codegen()
 
         return self.kernel_node.node.codegen_with_epilogue_fusion(
-            wrapper, (self.writing_node.node, new_kernel_src, additional_args)
+            wrapper,
+            (
+                self.writing_node.node,
+                new_kernel_src,
+                additional_args + additional_out_args,
+            ),
         )
 
     def is_extern(self) -> bool:
@@ -5320,7 +5696,17 @@ class Scheduler:
                 config.loop_ordering_after_fusion
                 or config.loop_index_inversion_in_fusion
             ):
+                old_len = len(nodes)
                 nodes = self.fuse_nodes_once(nodes, is_reorder_round=True)
+                if len(nodes) != old_len:
+                    # Reordering unlocked fusions; the newly fused groups may
+                    # themselves be fusable (e.g. as a user-kernel epilogue),
+                    # so run normal rounds again until stable.
+                    for i in range(10):
+                        old_len = len(nodes)
+                        nodes = self.fuse_nodes_once(nodes, is_reorder_round=False)
+                        if len(nodes) == old_len or len(nodes) == 1:
+                            break
             return nodes
 
     def process_grouped_nodes(self) -> None:
@@ -7950,7 +8336,11 @@ class Scheduler:
             write_name = self.mutation_renames.get(cd.name, cd.name)
             remaining = remaining_deps_by_name.get(write_name)
             if remaining:
-                for rd in remaining:
+                # iterate a snapshot: removing while iterating skips the
+                # element after each removal, leaving later reads of the
+                # same buffer unevaluated (bites when one consumer reads a
+                # producer's output at 2+ distinct indices)
+                for rd in list(remaining):
                     if isinstance(cd, MemoryDep) and self.fusable_read_and_write(
                         rd.rename(self.mutation_renames),
                         cd,

@@ -151,8 +151,9 @@ class KernelSideTable:
     id_to_kernel: dict[int, "TritonKernelType"] = {}
     kernel_to_id: dict["TritonKernelType", int] = {}
     constant_args: dict[int, dict[str, Any]] = {}
-    output_tiles: dict[int, tuple[str, ...]] = {}
-    pid_remaps: dict[int, tuple[str, ...]] = {}
+    fusion_metadata: dict[
+        int, tuple[tuple[str, ...] | None, tuple[str, ...] | None]
+    ] = {}
     lock = threading.Lock()
 
     # Returns index on the table
@@ -190,19 +191,25 @@ class KernelSideTable:
             )
         return self.constant_args[idx]
 
-    def set_output_tile(self, kernel_idx: int, output_tile: tuple[str, ...]) -> None:
+    def add_fusion_metadata(
+        self,
+        output_tile: tuple[str, ...] | None,
+        pid_remap: tuple[str, ...] | None,
+    ) -> int:
         with self.lock:
-            self.output_tiles[kernel_idx] = output_tile
+            idx = len(self.fusion_metadata)
+            self.fusion_metadata[idx] = (output_tile, pid_remap)
+            return idx
 
-    def get_output_tile(self, kernel_idx: int) -> "tuple[str, ...] | None":
-        return self.output_tiles.get(kernel_idx)
+    def get_output_tile(self, idx: int | None) -> "tuple[str, ...] | None":
+        if idx is None:
+            return None
+        return self.fusion_metadata[idx][0]
 
-    def set_pid_remap(self, kernel_idx: int, pid_remap: tuple[str, ...]) -> None:
-        with self.lock:
-            self.pid_remaps[kernel_idx] = pid_remap
-
-    def get_pid_remap(self, kernel_idx: int) -> "tuple[str, ...] | None":
-        return self.pid_remaps.get(kernel_idx)
+    def get_pid_remap(self, idx: int | None) -> "tuple[str, ...] | None":
+        if idx is None:
+            return None
+        return self.fusion_metadata[idx][1]
 
     # Resets the table (only meant to be used in unit tests)
     # This is only safe assuming single threaded execution
@@ -210,8 +217,7 @@ class KernelSideTable:
         self.id_to_kernel = {}
         self.kernel_to_id = {}
         self.constant_args = {}
-        self.output_tiles = {}
-        self.pid_remaps = {}
+        self.fusion_metadata = {}
 
 
 kernel_side_table = KernelSideTable()
@@ -1213,6 +1219,7 @@ class TritonKernelWrapperMutation(_TritonKernelWrapper):
         grid: list["TritonGridType"],
         tma_descriptor_metadata: TMADescriptorMetadata,
         kwargs: dict[str, Any],
+        fusion_metadata_idx: int | None = None,
     ) -> Any:
         # pyrefly: ignore [missing-attribute]
         return super().__call__(
@@ -1221,6 +1228,7 @@ class TritonKernelWrapperMutation(_TritonKernelWrapper):
             grid=grid,
             tma_descriptor_metadata=tma_descriptor_metadata,
             kwargs=kwargs,
+            fusion_metadata_idx=fusion_metadata_idx,
         )
 
 
@@ -1240,6 +1248,7 @@ class TritonKernelWrapperFunctional(_TritonKernelWrapper):
         tma_descriptor_metadata: TMADescriptorMetadata,
         kwargs: dict[str, Any],
         tensors_to_clone: list[str],
+        fusion_metadata_idx: int | None = None,
     ) -> dict[str, Any]:
         # pyrefly: ignore [missing-attribute]
         return super().__call__(
@@ -1249,6 +1258,7 @@ class TritonKernelWrapperFunctional(_TritonKernelWrapper):
             tma_descriptor_metadata=tma_descriptor_metadata,
             kwargs=kwargs,
             tensors_to_clone=tensors_to_clone,
+            fusion_metadata_idx=fusion_metadata_idx,
         )
 
 
@@ -1267,6 +1277,7 @@ def triton_kernel_wrapper_mutation_dense(
     grid: list["TritonGridType"],
     tma_descriptor_metadata: TMADescriptorMetadata,
     kwargs: dict[str, Any],
+    fusion_metadata_idx: int | None = None,
 ) -> None:
     from torch._inductor.codegen.wrapper import user_defined_kernel_grid_fn_code
 
@@ -1355,6 +1366,7 @@ def triton_kernel_wrapper_mutation_fake_tensor_mode(
     grid: list["TritonGridType"],
     tma_descriptor_metadata: TMADescriptorMetadata,
     kwargs: dict[str, Any],
+    fusion_metadata_idx: int | None = None,
 ) -> None:
     return None
 
@@ -1367,6 +1379,7 @@ def _(
     grid: list["TritonGridType"],
     tma_descriptor_metadata: TMADescriptorMetadata,
     kwargs: dict[str, Any],
+    fusion_metadata_idx: int | None = None,
 ) -> None:
     return None
 
@@ -1404,18 +1417,18 @@ def triton_kernel_wrapper_mutation_proxy_torch_dispatch_mode(
     grid: list["TritonGridType"],
     tma_descriptor_metadata: TMADescriptorMetadata,
     kwargs: dict[str, Any],
+    fusion_metadata_idx: int | None = None,
 ) -> None:
-    trace_triton_kernel_wrapper(
-        mode,
-        triton_kernel_wrapper_mutation,
-        {
-            "kernel_idx": kernel_idx,
-            "constant_args_idx": constant_args_idx,
-            "grid": grid,
-            "tma_descriptor_metadata": tma_descriptor_metadata,
-            "kwargs": kwargs,
-        },
-    )
+    node_args = {
+        "kernel_idx": kernel_idx,
+        "constant_args_idx": constant_args_idx,
+        "grid": grid,
+        "tma_descriptor_metadata": tma_descriptor_metadata,
+        "kwargs": kwargs,
+    }
+    if fusion_metadata_idx is not None:
+        node_args["fusion_metadata_idx"] = fusion_metadata_idx
+    trace_triton_kernel_wrapper(mode, triton_kernel_wrapper_mutation, node_args)
 
     return None
 
@@ -1448,6 +1461,7 @@ def triton_kernel_wrapper_mutation_functionalize(
     grid: list["TritonGridType"],
     tma_descriptor_metadata: TMADescriptorMetadata,
     kwargs: dict[str, Any],
+    fusion_metadata_idx: int | None = None,
 ) -> None:
     unwrapped_kwargs = ctx.unwrap_tensors(kwargs)  # type: ignore[arg-type]
     # TODO(oulgen): Preexisting bug, if two kernel inputs are views of each
@@ -1465,6 +1479,7 @@ def triton_kernel_wrapper_mutation_functionalize(
             tma_descriptor_metadata=tma_descriptor_metadata,
             kwargs=unwrapped_kwargs,
             tensors_to_clone=tensors_to_clone,
+            fusion_metadata_idx=fusion_metadata_idx,
         )
 
     if not set(unwrapped_outputs.keys()).issubset(set(kwargs.keys())):
@@ -1497,6 +1512,7 @@ def triton_kernel_wrapper_functional_dense(
     tma_descriptor_metadata: TMADescriptorMetadata,
     kwargs: dict[str, Any],
     tensors_to_clone: list[str],
+    fusion_metadata_idx: int | None = None,
 ) -> dict[str, Any]:
     # TODO(oulgen): For performance reasons, we want to ensure that these
     # `clone_preserve_strides` calls are never executed at runtime
@@ -1512,6 +1528,7 @@ def triton_kernel_wrapper_functional_dense(
         grid=grid,
         tma_descriptor_metadata=tma_descriptor_metadata,
         kwargs=kwargs,
+        fusion_metadata_idx=fusion_metadata_idx,
     )
     return {key: val for key, val in kwargs.items() if key in tensors_to_clone}
 
@@ -1525,6 +1542,7 @@ def triton_kernel_wrapper_functional_fake_tensor_mode(
     tma_descriptor_metadata: TMADescriptorMetadata,
     kwargs: dict[str, Any],
     tensors_to_clone: list[str],
+    fusion_metadata_idx: int | None = None,
 ) -> dict[str, Any]:
     # TODO(oulgen): For performance reasons, we want to ensure that these
     # `clone_preserve_strides` calls are never executed at runtime
@@ -1547,19 +1565,19 @@ def triton_kernel_wrapper_functional_proxy_torch_dispatch_mode(
     tma_descriptor_metadata: TMADescriptorMetadata,
     kwargs: dict[str, Any],
     tensors_to_clone: list[str],
+    fusion_metadata_idx: int | None = None,
 ) -> dict[str, Any]:
-    ret = trace_triton_kernel_wrapper(
-        mode,
-        triton_kernel_wrapper_functional,
-        {
-            "kernel_idx": kernel_idx,
-            "constant_args_idx": constant_args_idx,
-            "grid": grid,
-            "tma_descriptor_metadata": tma_descriptor_metadata,
-            "kwargs": kwargs,
-            "tensors_to_clone": tensors_to_clone,
-        },
-    )
+    node_args = {
+        "kernel_idx": kernel_idx,
+        "constant_args_idx": constant_args_idx,
+        "grid": grid,
+        "tma_descriptor_metadata": tma_descriptor_metadata,
+        "kwargs": kwargs,
+        "tensors_to_clone": tensors_to_clone,
+    }
+    if fusion_metadata_idx is not None:
+        node_args["fusion_metadata_idx"] = fusion_metadata_idx
+    ret = trace_triton_kernel_wrapper(mode, triton_kernel_wrapper_functional, node_args)
     if ret is None:
         raise AssertionError("trace_triton_kernel_wrapper returned None")
     return ret
@@ -1574,6 +1592,7 @@ def triton_kernel_wrapper_functional_functionalize(
     tma_descriptor_metadata: TMADescriptorMetadata,
     kwargs: dict[str, Any],
     tensors_to_clone: list[str],
+    fusion_metadata_idx: int | None = None,
 ) -> dict[str, Any]:
     unwrapped_kwargs = ctx.unwrap_tensors(kwargs)  # type: ignore[arg-type]
     with ctx.redispatch_to_next():
@@ -1584,6 +1603,7 @@ def triton_kernel_wrapper_functional_functionalize(
             tma_descriptor_metadata=tma_descriptor_metadata,
             kwargs=unwrapped_kwargs,
             tensors_to_clone=tensors_to_clone,
+            fusion_metadata_idx=fusion_metadata_idx,
         )
         return ctx.wrap_tensors(outputs)  # type: ignore[return-value,arg-type]
 
@@ -1840,6 +1860,8 @@ class TritonHOPifier:
             kernel_idx=kernel_idx,
             grid=grid,
             kernel_source=self.get_kernel_source(variable),
+            output_tile=getattr(variable, "output_tile", None),
+            pid_remap=getattr(variable, "pid_remap", None),
         )
 
     def call_getitem(
@@ -2338,15 +2360,20 @@ class TracingTritonHOPifier(TritonHOPifier):
             raise AssertionError(
                 f"kernel_idx must be an int, got {type(variable.kernel_idx)}"
             )
-        return triton_kernel_wrapper_mutation(
-            kernel_idx=variable.kernel_idx,
-            constant_args_idx=constant_args_idx,
-            grid=grids,  # type: ignore[arg-type]
+        call_kwargs: dict[str, Any] = {
+            "kernel_idx": variable.kernel_idx,
+            "constant_args_idx": constant_args_idx,
+            "grid": grids,
             # TMA descriptor capturing not yet
             # supported in non-dynamo tracing
-            tma_descriptor_metadata={},
-            kwargs=graphable_args,
-        )
+            "tma_descriptor_metadata": {},
+            "kwargs": graphable_args,
+        }
+        if variable.output_tile is not None or variable.pid_remap is not None:
+            call_kwargs["fusion_metadata_idx"] = kernel_side_table.add_fusion_metadata(
+                variable.output_tile, variable.pid_remap
+            )
+        return triton_kernel_wrapper_mutation(**call_kwargs)
 
 
 tracing_triton_hopifier_singleton = TracingTritonHOPifier()
@@ -2377,11 +2404,6 @@ class TraceableTritonKernelWrapper:
         tracing_triton_hopifier_singleton.init_variable(self, kernel, kernel_idx, grid)
         if self.kernel is None or self.kernel_idx is None:
             raise AssertionError("kernel was not initialized properly")
-
-        if output_tile is not None:
-            kernel_side_table.set_output_tile(self.kernel_idx, output_tile)
-        if pid_remap is not None:
-            kernel_side_table.set_pid_remap(self.kernel_idx, pid_remap)
 
     def __getitem__(self, *args: Sequence[Any]) -> "TraceableTritonKernelWrapper":
         return tracing_triton_hopifier_singleton.call_getitem(self, args)  # type: ignore[return-value]

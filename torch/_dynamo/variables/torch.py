@@ -1194,25 +1194,30 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                         *graph_break_hints.SUPPORTABLE,
                     ],
                 )
-            kernel_var = args[0]
-            from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+            kernel_var = args[0].realize()
 
             output_tile_var = kwargs.get("output_tile")
-            if output_tile_var is not None:
-                output_tile = output_tile_var.as_python_constant()
-                kernel_side_table.set_output_tile(
-                    kernel_var.kernel_idx,  # pyrefly: ignore[missing-attribute]
-                    output_tile,
-                )
+            output_tile = (
+                output_tile_var.as_python_constant()
+                if output_tile_var is not None
+                else None
+            )
             pid_remap_var = kwargs.get("pid_remap")
-            if pid_remap_var is not None:
-                pid_remap = pid_remap_var.as_python_constant()
-                kernel_side_table.set_pid_remap(
-                    kernel_var.kernel_idx,  # pyrefly: ignore[missing-attribute]
-                    pid_remap,
-                )
-            # wrap_triton / capture_triton is a no-op in dynamo
-            return kernel_var
+            pid_remap = (
+                pid_remap_var.as_python_constant() if pid_remap_var is not None else None
+            )
+
+            if output_tile is None and pid_remap is None:
+                return kernel_var
+
+            return type(kernel_var)(
+                kernel=kernel_var.kernel,
+                kernel_idx=kernel_var.kernel_idx,
+                grid=kernel_var.grid,
+                kernel_source=kernel_var.kernel_source,
+                output_tile=output_tile,
+                pid_remap=pid_remap,
+            )
 
         @register(*REWRITE_OPS_TO_TENSOR_SIZE_METHOD)
         def handle_tensor_size_rewrites(
